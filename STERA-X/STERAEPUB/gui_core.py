@@ -5,7 +5,7 @@ from html import unescape
 from os import path, remove
 from sys import argv, platform
 from json import loads, dumps
-from subprocess import call
+from subprocess import Popen
 from urllib.parse import unquote
 from .userpanel_ui import (
     QtCore,
@@ -54,29 +54,51 @@ _COLOPHON_FIELD_PATS = (
 )
 
 
+_COLOPHON_TITLES = frozenset((
+    '版權頁', '版权页', '版權', '版权', '版權信息', '版权信息',
+    '版權頁面', '版权页面', '奥付', '奧付', 'colophon', 'copyright',
+))
+_HTML_TITLE_PAT = compile(r'(?is)<title\b[^>]*>([\s\S]*?)</title>')
+_OPF_CREATOR_PAT = compile(r'(?is)<dc:creator\b[^>]*>\s*([^<>]+?)\s*</dc:creator>')
+_OPF_DESC_PAT = compile(r'(?is)<dc:description\b[^>]*>([\s\S]*?)</dc:description>')
+_PROJECT_URL = 'https://github.com/mcss1314/STERA-Pro'
+
+
 def _find_colophon_page_id(bk):
-    if not hasattr(bk, 'getnavid'):
-        return None
-    navid = bk.getnavid()
-    if not navid:
-        return None
-    nav_html = bk.readfile(navid)
-    if not nav_html:
-        return None
-    m_toc = _NAV_TOC_PAT.search(nav_html)
-    if not m_toc:
-        return None
-    for m_link in _NAV_LINK_PAT.finditer(m_toc.group(1)):
-        href, inner = m_link.group(1), m_link.group(2)
-        title = unescape(setsum.sub('', inner)).strip(' \t\r\n\u3000\xa0')
-        if title == '版權頁':
-            bsn = href.split('#', 1)[0].strip().rsplit('/', 1)[-1]
-            if not bsn:
-                return None
-            pid = bk.basename_to_id(bsn)
-            if not pid:
-                pid = bk.basename_to_id(unquote(bsn))
-            return pid
+    if hasattr(bk, 'getnavid'):
+        navid = bk.getnavid()
+        if navid:
+            nav_html = bk.readfile(navid)
+            if nav_html:
+                m_toc = _NAV_TOC_PAT.search(nav_html)
+                if m_toc:
+                    for m_link in _NAV_LINK_PAT.finditer(m_toc.group(1)):
+                        href, inner = m_link.group(1), m_link.group(2)
+                        title = unescape(setsum.sub('', inner)).strip(' \t\r\n\u3000\xa0')
+                        if title in _COLOPHON_TITLES or title.lower() in _COLOPHON_TITLES:
+                            bsn = href.split('#', 1)[0].strip().rsplit('/', 1)[-1]
+                            if bsn:
+                                pid = bk.basename_to_id(bsn) or bk.basename_to_id(unquote(bsn))
+                                if pid:
+                                    return pid
+    # 回退：按文件名或页面 <title> 查找简繁/日文版权页
+    if hasattr(bk, 'text_iter'):
+        navid = bk.getnavid() if hasattr(bk, 'getnavid') else None
+        for pid, href in bk.text_iter():
+            if pid == navid:
+                continue
+            low_href = unquote(href).rsplit('/', 1)[-1].lower()
+            if 'colophon' in low_href or 'copyright' in low_href:
+                return pid
+            try:
+                xhtml = bk.readfile(pid) or ''
+            except Exception:
+                continue
+            m_t = _HTML_TITLE_PAT.search(xhtml)
+            if m_t:
+                pt = unescape(setsum.sub('', m_t.group(1))).strip(' \t\r\n\u3000\xa0')
+                if pt in _COLOPHON_TITLES or pt.lower() in _COLOPHON_TITLES:
+                    return pid
     return None
 
 
@@ -146,7 +168,18 @@ class UI(Ui_panel):
         sdir, self.bk, self.panel = path.join(bk._w.plugin_dir, bk._w.plugin_name), bk, panel
         self.config, self.para = path.join(sdir, 'config.json'), None
         self.setupUi(panel)
+        try:
+            from . import __version__ as pkg_version
+            self.header_subtitle.setText(f'V{pkg_version}')
+        except Exception:
+            pass
         apply_modern_theme(panel, QtWidgets.QApplication.instance(), bk)
+
+        has_materials = path.isdir(path.join(sdir, 'materials'))
+        if not has_materials:
+            no_mat_tip = '未检测到本地 materials 素材目录，运行时将自动保留原书样式表与字体并跳过素材导入'
+            self.tem_check.setToolTip(no_mat_tip)
+            self.del_check.setToolTip(no_mat_tip)
 
         icon_path = path.join(sdir, 'plugin.png')
         if path.exists(icon_path):
@@ -193,9 +226,24 @@ class UI(Ui_panel):
         self.config_reset.clicked.connect(self.reset_config)
         self.to_content.clicked.connect(lambda: self.to_fold(sdir))
         self.to_github.clicked.connect(lambda: QtGui.QDesktopServices.openUrl(
-            QtCore.QUrl('https://github.com/Minami926494/STERA')))
+            QtCore.QUrl(_PROJECT_URL)))
         self.from_opf.clicked.connect(self.get_opfinfo)
         self.from_colophon.clicked.connect(self.get_colophoninfo)
+
+        # 常用快捷键：Esc 取消关闭，Ctrl+Enter 触发开始
+        _Shortcut = getattr(QtGui, 'QShortcut', None) or getattr(QtWidgets, 'QShortcut', None)
+        if _Shortcut is not None:
+            self._esc_shortcut = _Shortcut(QtGui.QKeySequence('Escape'), panel)
+            self._esc_shortcut.activated.connect(panel.close)
+            self._go_shortcut = _Shortcut(QtGui.QKeySequence('Ctrl+Return'), panel)
+            self._go_shortcut.activated.connect(
+                lambda: self.launch_start.click() if self.launch_start.isEnabled() else None
+            )
+            self._go_enter_shortcut = _Shortcut(QtGui.QKeySequence('Ctrl+Enter'), panel)
+            self._go_enter_shortcut.activated.connect(
+                lambda: self.launch_start.click() if self.launch_start.isEnabled() else None
+            )
+
         self.check_input()
         panel.show()
 
@@ -233,43 +281,84 @@ class UI(Ui_panel):
         if cleaned != self.isbn.text():
             self.isbn.setText(cleaned)
 
-    def load_config(self):
+    def _load_saved_prefs(self):
+        # 优先读取 Sigil 官方插件配置存储 (bk.getPrefs)，若为空则无缝回退兼容旧版 config.json
+        if hasattr(self.bk, 'getPrefs'):
+            try:
+                prefs = self.bk.getPrefs()
+                if isinstance(prefs, dict) and prefs:
+                    return dict(prefs)
+            except Exception:
+                pass
         if path.exists(self.config):
             try:
                 with open(self.config, encoding='utf-8') as config:
                     para = loads(config.read())
+                if isinstance(para, dict):
+                    return para
             except Exception:
-                return
-            if not isinstance(para, dict):
-                return
-            self.auto_check.setChecked(bool(para.get('auto', True)))
-            self.t2s_check.setChecked(bool(para.get('t2s', True)))
-            self.sub_check.setChecked(bool(para.get('sub', True)))
-            self.cps_check.setChecked(bool(para.get('cps', True)))
-            self.chk_check.setChecked(bool(para.get('chk', True)))
-            self.tem_check.setChecked(bool(para.get('tem', True)))
-            self.del_check.setChecked(bool(para.get('del', True)))
-            self.orig_check.setChecked(bool(para.get('orig', False)))
-            self.flow_class.setChecked(bool(para.get('flow_class', True)))
-            self.flow_tag.setChecked(bool(para.get('flow_tag', True)))
-            self.flow_text.setChecked(bool(para.get('flow_text', True)))
-            self.flow_title.setChecked(bool(para.get('flow_title', True)))
-            self.flow_note.setChecked(bool(para.get('flow_note', True)))
-            self.flow_image.setChecked(bool(para.get('flow_image', True)))
-            self.flow_page.setChecked(bool(para.get('flow_page', True)))
-            self.title.setText(str(para.get('tit') or ''))
-            self.volume.setText(str(para.get('vol') or ''))
-            self.subtitle.setText(str(para.get('stit') or ''))
-            self.isbn.setText(str(para.get('isbn') or ''))
-            self.writer.setText(str(para.get('writer') or ''))
-            self.painter.setText(str(para.get('painter') or ''))
-            self.translator.setText(str(para.get('translator') or ''))
-            self.introducer.setText(str(para.get('introducer') or ''))
-            self.inputer.setText(str(para.get('inputer') or ''))
-            self.epuber.setText(str(para.get('epuber') or ''))
-            self.summary.setPlainText(unescape(setsum.sub('', str(para.get('summary') or ''))))
+                pass
+        return None
+
+    def _save_prefs(self, data):
+        saved = False
+        if hasattr(self.bk, 'getPrefs') and hasattr(self.bk, 'savePrefs'):
+            try:
+                prefs = self.bk.getPrefs()
+                if hasattr(prefs, 'clear') and hasattr(prefs, 'update'):
+                    prefs.clear()
+                    prefs.update(data)
+                    self.bk.savePrefs(prefs)
+                    saved = True
+            except Exception:
+                saved = False
+        if not saved:
+            try:
+                with open(self.config, mode='w', encoding='utf-8') as config:
+                    config.write(dumps(data))
+            except OSError:
+                pass
+
+    def load_config(self):
+        para = self._load_saved_prefs()
+        if not isinstance(para, dict):
+            return
+        self.auto_check.setChecked(bool(para.get('auto', True)))
+        self.t2s_check.setChecked(bool(para.get('t2s', True)))
+        self.sub_check.setChecked(bool(para.get('sub', True)))
+        self.cps_check.setChecked(bool(para.get('cps', True)))
+        self.chk_check.setChecked(bool(para.get('chk', True)))
+        self.tem_check.setChecked(bool(para.get('tem', True)))
+        self.del_check.setChecked(bool(para.get('del', True)))
+        self.orig_check.setChecked(bool(para.get('orig', False)))
+        self.flow_class.setChecked(bool(para.get('flow_class', True)))
+        self.flow_tag.setChecked(bool(para.get('flow_tag', True)))
+        self.flow_text.setChecked(bool(para.get('flow_text', True)))
+        self.flow_title.setChecked(bool(para.get('flow_title', True)))
+        self.flow_note.setChecked(bool(para.get('flow_note', True)))
+        self.flow_image.setChecked(bool(para.get('flow_image', True)))
+        self.flow_page.setChecked(bool(para.get('flow_page', True)))
+        self.title.setText(str(para.get('tit') or ''))
+        self.volume.setText(str(para.get('vol') or ''))
+        self.subtitle.setText(str(para.get('stit') or ''))
+        self.isbn.setText(str(para.get('isbn') or ''))
+        self.writer.setText(str(para.get('writer') or ''))
+        self.painter.setText(str(para.get('painter') or ''))
+        self.translator.setText(str(para.get('translator') or ''))
+        self.introducer.setText(str(para.get('introducer') or ''))
+        self.inputer.setText(str(para.get('inputer') or ''))
+        self.epuber.setText(str(para.get('epuber') or ''))
+        self.summary.setPlainText(unescape(setsum.sub('', str(para.get('summary') or ''))))
 
     def reset_config(self):
+        if hasattr(self.bk, 'getPrefs') and hasattr(self.bk, 'savePrefs'):
+            try:
+                prefs = self.bk.getPrefs()
+                if hasattr(prefs, 'clear'):
+                    prefs.clear()
+                    self.bk.savePrefs(prefs)
+            except Exception:
+                pass
         if path.exists(self.config):
             try:
                 remove(self.config)
@@ -361,6 +450,19 @@ class UI(Ui_panel):
                 self.subtitle.setText('')
             self.title.setText(title.strip())
         self.isbn.setText(isbn.group(1) if isbn else '')
+        # 仅在作者/简介当前为空时补充 OPF 元数据，避免覆盖手工填写内容
+        if not getstr(self.writer):
+            m_creator = _OPF_CREATOR_PAT.search(raw_meta)
+            if m_creator:
+                creator = unescape(m_creator.group(1)).strip()
+                if creator:
+                    self.writer.setText(creator)
+        if not self.summary.toPlainText().strip():
+            m_desc = _OPF_DESC_PAT.search(raw_meta)
+            if m_desc:
+                desc = unescape(setsum.sub('', m_desc.group(1))).strip()
+                if desc:
+                    self.summary.setPlainText(desc)
 
     def get_colophoninfo(self):
         try:
@@ -391,7 +493,7 @@ class UI(Ui_panel):
             return
         cmd = 'open' if platform == 'darwin' else 'xdg-open'
         try:
-            call((cmd, sdir))
+            Popen((cmd, sdir))
         except Exception:
             pass
 
@@ -424,6 +526,5 @@ class UI(Ui_panel):
             'epuber': getstr(self.epuber),
             'summary': getsum.sub('', self.summary.toHtml()) if self.summary.toPlainText() else '',
         }
-        with open(self.config, mode='w', encoding='utf-8') as config:
-            config.write(dumps(self.para))
+        self._save_prefs(self.para)
         QtCore.QCoreApplication.quit()
