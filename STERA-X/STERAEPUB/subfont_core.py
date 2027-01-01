@@ -26,6 +26,15 @@ css_import = compile(r'(?i)@import\s+(?:url\(\s*)?[\'"]?([^\'"()\s;]+)[\'"]?\s*\
 css_link = compile(r'(?i)<link[^>]*?href=[\'"]([^\'"]+)[\'"]')
 style_font = compile(r'(?is)<style[^>]*?>([\s\S]*?)</style>')
 line_font = compile(r'(?i)(?:^|[;\s])font-family\s*:\s*([^;]+?)(?:\s*(!important))?\s*(?:;|$)')
+_LINE_FONT_SHORTHAND = compile(r'(?i)(?:^|[;\s])font\s*:\s*([^;]+?)(?:\s*(!important))?\s*(?:;|$)')
+_FONT_SHORTHAND_SIZE = compile(
+    r'(?i)(?:^|\s)(?:\d*\.?\d+(?:px|pt|em|rem|ex|ch|vw|vh|vmin|vmax|%|cm|mm|in|pc|q)'
+    r'|xx-small|x-small|small|medium|large|x-large|xx-large|smaller|larger)'
+    r'(?:\s*/\s*(?:normal|\d*\.?\d+(?:px|pt|em|rem|%|cm|mm|in|pc|q)?))?\s+(.+)$'
+)
+_PSEUDO_CONTENT_STR = compile(r'"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'')
+_CSS_HEX_ESC = compile(r'\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?')
+_PSEUDO_SUFFIX = compile(r'(?i)::?((?:before|after|first-line|first-letter))$')
 src_url = compile(r'(?i)url\(\s*[\'"]?([^\'"()\s]+)[\'"]?\s*\)')
 sel_id = compile(r'#[A-Za-z_\-\d]+')
 sel_cls = compile(r'(?:\.[A-Za-z_\-\d]+|\[[^\]]+\]|:(?!:)[A-Za-z_\-]+(?:\([^)]*\))?)')
@@ -50,15 +59,46 @@ def _parse_families(value):
     return [f for f in (_clean_family(part) for part in value.split(',')) if f]
 
 
+def _extract_font_family_from_shorthand(font_val):
+    """从 CSS font 简写属性提取末尾 font-family 列表（如 font: bold 1.2em/1.5 "MyFont", serif）"""
+    if not font_val:
+        return ''
+    m = _FONT_SHORTHAND_SIZE.search(font_val.strip())
+    return m.group(1).strip() if m else ''
+
+
+def _decode_css_content_chars(content_val):
+    """提取 CSS content 属性中引号字符串字面量字符（含 \\XXXX Unicode 转义）"""
+    if not content_val:
+        return ''
+    out = []
+    for m in _PSEUDO_CONTENT_STR.finditer(content_val):
+        raw = m.group(1) if m.group(1) is not None else m.group(2)
+        if not raw:
+            continue
+
+        def _unesc_hex(hm):
+            try:
+                cp = int(hm.group(1), 16)
+                return chr(cp) if 0 < cp <= 0x10FFFF else ''
+            except ValueError:
+                return ''
+
+        decoded = _CSS_HEX_ESC.sub(_unesc_hex, raw)
+        decoded = decoded.replace('\\"', '"').replace("\\'", "'").replace('\\\\', '\\')
+        out.append(decoded)
+    return white_clear.sub('', ''.join(out))
+
+
 def _split_selectors(selector_text):
-    parts, buf, depth, quote = [], [], 0, None
+    parts, buf, depth, quote_ch = [], [], 0, None
     for ch in selector_text:
-        if quote:
+        if quote_ch:
             buf.append(ch)
-            if ch == quote:
-                quote = None
+            if ch == quote_ch:
+                quote_ch = None
         elif ch in ('"', "'"):
-            quote = ch
+            quote_ch = ch
             buf.append(ch)
         elif ch in ('[', '('):
             depth += 1
@@ -109,7 +149,7 @@ def _expand_css(bk, css_text, visited):
     return css_import.sub(_replace_import, cleaned)
 
 
-def _collect_rules(rules, bk, id2fmls, fml2ids, out_rules):
+def _collect_rules(rules, bk, id2fmls, fml2ids, out_rules, pseudo_rules):
     for rule in rules:
         rtype = getattr(rule, 'type', None)
         if rtype == getattr(rule, 'FONT_FACE_RULE', 5):
@@ -133,14 +173,20 @@ def _collect_rules(rules, bk, id2fmls, fml2ids, out_rules):
                     break
         elif rtype == getattr(rule, 'STYLE_RULE', 1):
             style = getattr(rule, 'style', None)
-            if style and style.fontFamily:
-                out_rules.append((
-                    rule.selectorText,
-                    style.fontFamily,
-                    bool(style.getPropertyPriority('font-family')),
-                ))
+            if not style:
+                continue
+            fml = style.fontFamily
+            imp = bool(style.getPropertyPriority('font-family'))
+            if not fml and style.font:
+                fml = _extract_font_family_from_shorthand(style.font)
+                imp = bool(style.getPropertyPriority('font'))
+            content_chars = _decode_css_content_chars(style.content) if style.content else ''
+            if content_chars:
+                pseudo_rules.append((rule.selectorText, content_chars, fml or ''))
+            if fml:
+                out_rules.append((rule.selectorText, fml, imp))
         elif hasattr(rule, 'cssRules'):
-            _collect_rules(rule.cssRules, bk, id2fmls, fml2ids, out_rules)
+            _collect_rules(rule.cssRules, bk, id2fmls, fml2ids, out_rules, pseudo_rules)
 
 
 def _cff_to_ttf(tt):
@@ -196,7 +242,8 @@ def _cff_to_ttf(tt):
 def subfont(bk):
     _safe_print('\n字体子集化……')
     parser = CSSParser(loglevel=logging.CRITICAL)
-    CSS, INLINE_STYLE, ID2FMLS, FML2IDS = {}, {}, {}, {}
+    CSS, CSS_PSEUDO, INLINE_STYLE, INLINE_PSEUDO = {}, {}, {}, {}
+    ID2FMLS, FML2IDS = {}, {}
     ID2CMAP, GLYPH, ID2DATA, ID2MIME, FONT, CHANGED = {}, {}, {}, {}, {}, {}
 
     for item in bk.manifest_iter():
@@ -206,22 +253,25 @@ def subfont(bk):
     for i in bk.css_iter():
         bsn = getbsn(i[1])
         CSS[bsn] = []
+        CSS_PSEUDO[bsn] = []
         try:
             expanded = _expand_css(bk, bk.readfile(i[0]), {bsn})
             sheet = parser.parseString(expanded)
-            _collect_rules(sheet.cssRules, bk, ID2FMLS, FML2IDS, CSS[bsn])
+            _collect_rules(sheet.cssRules, bk, ID2FMLS, FML2IDS, CSS[bsn], CSS_PSEUDO[bsn])
         except Exception as exc:
             _safe_print('　-跳过样式表：【', bsn, '】（解析失败：', exc, '）')
 
-    # Collect @font-face & style rules from inline <style> blocks before pruning unused fonts
+    # Collect @font-face, @import & style rules from inline <style> blocks before pruning unused fonts
     for i in bk.text_iter():
         try:
             xh = bk.readfile(i[0])
             inline_css = ''.join(style_font.findall(xh))
             if inline_css.strip():
                 INLINE_STYLE[i[0]] = []
-                sheet = parser.parseString(css_comment.sub('', inline_css))
-                _collect_rules(sheet.cssRules, bk, ID2FMLS, FML2IDS, INLINE_STYLE[i[0]])
+                INLINE_PSEUDO[i[0]] = []
+                expanded_inline = _expand_css(bk, inline_css, set())
+                sheet = parser.parseString(expanded_inline)
+                _collect_rules(sheet.cssRules, bk, ID2FMLS, FML2IDS, INLINE_STYLE[i[0]], INLINE_PSEUDO[i[0]])
         except Exception as exc:
             _safe_print('　-跳过内联样式：【', getbsn(i[1]), '】（解析失败：', exc, '）')
 
@@ -274,6 +324,53 @@ def subfont(bk):
                 _safe_print('　-跳过删除：【', bsn, '】（', exc, '）')
 
     fml_lookup = {k.lower(): k for k in GLYPH}
+    chain_cache = {}
+
+    def _resolve_chain(fml_str):
+        if not fml_str:
+            return None
+        cached = chain_cache.get(fml_str)
+        if cached is not None:
+            return cached
+        chain = []
+        for f in _parse_families(fml_str):
+            fl = f.lower()
+            if fl in _CSS_KEYWORDS:
+                continue
+            canonical = fml_lookup.get(fl)
+            if canonical and canonical not in chain:
+                chain.append(canonical)
+        res = tuple(chain)
+        chain_cache[fml_str] = res
+        return res
+
+    def _resolve_inherit(fml_str, parent_fml):
+        if not parent_fml or 'inherit' not in fml_str.lower():
+            return fml_str
+        fams = _parse_families(fml_str)
+        if not any(f.lower() == 'inherit' for f in fams):
+            return fml_str
+        parent_fams = _parse_families(parent_fml)
+        resolved = []
+        for f in fams:
+            if f.lower() == 'inherit':
+                resolved.extend(parent_fams)
+            else:
+                resolved.append(f)
+        return ', '.join(resolved)
+
+    def _record_text(chain, raw_text):
+        if not chain or not raw_text:
+            return
+        chars = white_clear.sub('', unescape(raw_text))
+        if not chars:
+            return
+        bucket = FONT.get(chain)
+        if bucket is None:
+            FONT[chain] = {ord(c) for c in chars}
+        else:
+            bucket.update(ord(c) for c in chars)
+
     html_parser = HTMLParser(encoding='utf-8')
 
     for i in bk.text_iter():
@@ -286,81 +383,99 @@ def subfont(bk):
         except Exception as exc:
             _safe_print('　-跳过页面：【', getbsn(i[1]), '】（解析失败：', exc, '）')
             continue
+
         STYLE = []
+        PSEUDO = []
         for j in css_link.findall(xh):
             jbsn = getbsn(j)
-            linked = CSS.get(jbsn) or CSS.get(unquote(jbsn))
+            jbsn_unq = unquote(jbsn)
+            linked = CSS.get(jbsn) or CSS.get(jbsn_unq)
             if linked:
                 STYLE.extend(linked)
+            lp = CSS_PSEUDO.get(jbsn) or CSS_PSEUDO.get(jbsn_unq)
+            if lp:
+                PSEUDO.extend(lp)
         inline_rules = INLINE_STYLE.get(i[0])
         if inline_rules:
             STYLE.extend(inline_rules)
+        inline_pseudo = INLINE_PSEUDO.get(i[0])
+        if inline_pseudo:
+            PSEUDO.extend(inline_pseudo)
 
-        ELEM = {}
+        # 直接记录每个元素的最高优先级直接命中字体，避免 O(N*depth) 后代集合拷贝与相减
+        DIRECT = {}
         for sel_text, fml, imp in STYLE:
             for single_sel in _split_selectors(sel_text):
+                if _PSEUDO_SUFFIX.search(single_sel):
+                    continue
                 spec = _selector_specificity(single_sel, imp)
                 try:
                     matched_nodes = dom.cssselect(single_sel, translator='xhtml')
                 except Exception:
                     continue
                 for k in matched_nodes:
-                    if k not in ELEM or ELEM[k][2] <= spec:
-                        ELEM[k] = [{k} | set(k.iterdescendants()), fml, spec]
+                    prev = DIRECT.get(k)
+                    if prev is None or prev[1] <= spec:
+                        DIRECT[k] = (fml, spec)
 
         for j in dom.xpath('//*[@style]'):
             style_attr = j.get('style') or ''
-            if 'font-family' not in style_attr.lower():
+            low = style_attr.lower()
+            if 'font' not in low:
                 continue
             m = line_font.search(style_attr)
-            if not m:
-                continue
-            fml, imp = m.groups()
-            spec = (1 if imp else 0, 1, 0, 0, 0)
-            if j not in ELEM or ELEM[j][2] <= spec:
-                ELEM[j] = [{j} | set(j.iterdescendants()), fml, spec]
-
-        # Traverse top-down so nearest ancestor's font-family is already resolved
-        for j in dom.iter():
-            if j not in ELEM:
-                continue
-            des, fml, _ = ELEM[j]
-            fams = _parse_families(fml)
-            has_inherit = any(f.lower() == 'inherit' for f in fams)
-            inherited = None
-            for k in j.iterancestors():
-                if k in ELEM:
-                    if has_inherit and inherited is None:
-                        inherited = ELEM[k][1]
-                    ELEM[k][0] -= des
-            if has_inherit and inherited is not None:
-                resolved = []
-                for f in fams:
-                    if f.lower() == 'inherit':
-                        resolved.extend(_parse_families(inherited))
-                    else:
-                        resolved.append(f)
-                ELEM[j][1] = ', '.join(resolved)
-
-        for j, (nodes, fml, _) in ELEM.items():
-            chain = []
-            for f in _parse_families(fml):
-                fl = f.lower()
-                if fl in _CSS_KEYWORDS:
+            if m:
+                fml, imp = m.groups()
+            else:
+                ms = _LINE_FONT_SHORTHAND.search(style_attr)
+                if not ms:
                     continue
-                canonical = fml_lookup.get(fl)
-                if canonical and canonical not in chain:
-                    chain.append(canonical)
-            if not chain:
-                continue
-            e = tuple(chain)
-            text = ''.join(''.join(k.xpath('./text()')) for k in nodes)
-            chars = white_clear.sub('', unescape(text))
-            if not chars:
-                continue
-            if e not in FONT:
-                FONT[e] = set()
-            FONT[e].update(ord(c) for c in chars)
+                fml = _extract_font_family_from_shorthand(ms.group(1))
+                imp = ms.group(2)
+                if not fml:
+                    continue
+            spec = (1 if imp else 0, 1, 0, 0, 0)
+            prev = DIRECT.get(j)
+            if prev is None or prev[1] <= spec:
+                DIRECT[j] = (fml, spec)
+
+        # 单遍 O(N) 自顶向下 DFS：继承解析 + 直接收集节点文本与子元素 tail 文本
+        EFF_FML = {} if PSEUDO else None
+        stack = [(dom, None)]
+        while stack:
+            el, parent_fml = stack.pop()
+            direct = DIRECT.get(el)
+            eff_fml = _resolve_inherit(direct[0], parent_fml) if direct is not None else parent_fml
+            if EFF_FML is not None and eff_fml:
+                EFF_FML[el] = eff_fml
+            chain = _resolve_chain(eff_fml) if eff_fml else None
+            if chain:
+                if el.text:
+                    _record_text(chain, el.text)
+                for ch in el:
+                    if ch.tail:
+                        _record_text(chain, ch.tail)
+            # 逆序入栈保持文档顺序遍历
+            children = list(el)
+            for ch in reversed(children):
+                if isinstance(ch.tag, str):
+                    stack.append((ch, eff_fml))
+
+        # 收集 ::before / ::after content 生成字符所需字形
+        if PSEUDO:
+            for sel_text, pchars, pfml in PSEUDO:
+                for single_sel in _split_selectors(sel_text):
+                    base_sel = _PSEUDO_SUFFIX.sub('', single_sel).strip() or '*'
+                    try:
+                        matched_nodes = dom.cssselect(base_sel, translator='xhtml')
+                    except Exception:
+                        continue
+                    for host in matched_nodes:
+                        host_fml = EFF_FML.get(host)
+                        eff_p = _resolve_inherit(pfml, host_fml) if pfml else host_fml
+                        chain = _resolve_chain(eff_p)
+                        if chain:
+                            _record_text(chain, pchars)
 
     HAS = {k: set() for k in GLYPH}
     LOSS = {k: set() for k in GLYPH}
@@ -402,13 +517,8 @@ def subfont(bk):
                 '　-缺字', str(ll), '个：【', bsn, '】=>【',
                 loss_str[:80], '】' if ll <= 80 else '】等',
             )
-        elif not has_chars:
-            _safe_print('　-删除：【', bsn, '】')
-            try:
-                bk.deletefile(fid)
-            except Exception as exc:
-                _safe_print('　-跳过删除：【', bsn, '】（', exc, '）')
-        else:
+        # 即使存在少量缺字，只要已有命中字形仍对已有字形执行子集化，避免整套几 MB 字体白白残留
+        if has_chars:
             hl = len(has_chars)
             has_str = ''.join(chr(j) for j in sorted(has_chars))
             keep = set(has_chars)
@@ -419,6 +529,13 @@ def subfont(bk):
                 '　+保留', str(hl), '个：【', bsn, '】=>【',
                 has_str[:80], '】' if hl <= 80 else '】等',
             )
+        elif not loss_chars:
+            _safe_print('　-删除：【', bsn, '】')
+            try:
+                bk.deletefile(fid)
+            except Exception as exc:
+                _safe_print('　-跳过删除：【', bsn, '】（', exc, '）')
+
     if subset_jobs:
         max_workers = max(1, min(os.cpu_count() or 4, 8, len(subset_jobs)))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
