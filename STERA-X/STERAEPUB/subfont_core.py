@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+import logging
+from io import BytesIO
+from html import unescape
+from multiprocessing import Pool
+from sys import stdout
+from css_parser import CSSParser
+from fontTools.pens.cu2quPen import Cu2QuPen
+from fontTools.pens.ttGlyphPen import TTGlyphPen
+from fontTools.subset import load_font, Subsetter, Options
+from fontTools.ttLib import TTFont, TTCollection, newTable
+from lxml.html import HTMLParser, document_fromstring
+from regex import compile, escape
+from .clear_core import getbsn
+
+# 字体子集化
+white_clear = compile(r'[\s　]+')
+html_clear = compile(
+    r'(?is)(?:<!--(?:(?!-->).)*?-->|<script\b[^>]*>[\s\S]*?</script>|<style\b[^>]*>[\s\S]*?</style>)'
+)
+css_comment = compile(r'/\*[\s\S]*?\*/')
+css_import = compile(r'(?i)@import\s+(?:url\(\s*)?[\'"]?([^\'"()\s;]+)[\'"]?\s*\)?[^;]*;')
+css_link = compile(r'(?i)<link[^>]*?href=[\'"]([^\'"]+)[\'"]')
+style_font = compile(r'(?is)<style[^>]*?>([\s\S]*?)</style>')
+line_font = compile(r'(?i)(?:^|[;\s])font-family\s*:\s*([^;]+?)(?:\s*(!important))?\s*(?:;|$)')
+src_url = compile(r'(?i)url\(\s*[\'"]?([^\'"()\s]+)[\'"]?\s*\)')
+sel_id = compile(r'#[A-Za-z_\-\d]+')
+sel_cls = compile(r'(?:\.[A-Za-z_\-\d]+|\[[^\]]+\]|:(?!:)[A-Za-z_\-]+(?:\([^)]*\))?)')
+sel_tag = compile(r'(?:^|[\s>+~])([A-Za-z][A-Za-z\d_-]*)')
+_CSS_KEYWORDS = frozenset(('initial', 'unset', 'inherit', 'revert'))
+
+
+def _safe_print(*args, sep=''):
+    text = sep.join(str(a) for a in args)
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(stdout, 'encoding', None) or 'utf-8'
+        print(text.encode(enc, errors='backslashreplace').decode(enc, errors='replace'))
+
+
+def _clean_family(name):
+    return name.strip().strip('\'"').strip()
+
+
+def _parse_families(value):
+    return [f for f in (_clean_family(part) for part in value.split(',')) if f]
+
+
+def _split_selectors(selector_text):
+    parts, buf, depth, quote = [], [], 0, None
+    for ch in selector_text:
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in ('"', "'"):
+            quote = ch
+            buf.append(ch)
+        elif ch in ('[', '('):
+            depth += 1
+            buf.append(ch)
+        elif ch in (']', ')'):
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == ',' and depth == 0:
+            sel = ''.join(buf).strip()
+            if sel:
+                parts.append(sel)
+            buf = []
+        else:
+            buf.append(ch)
+    sel = ''.join(buf).strip()
+    if sel:
+        parts.append(sel)
+    return parts
+
+
+def _selector_specificity(selector, important):
+    s = selector.strip()
+    ids = len(sel_id.findall(s))
+    s_no_id = sel_id.sub('', s)
+    cls_attr = len(sel_cls.findall(s_no_id))
+    s_no_cls = sel_cls.sub('', s_no_id)
+    tags = len(sel_tag.findall(s_no_cls))
+    return (1 if important else 0, 0, ids, cls_attr, tags)
+
+
+def _expand_css(bk, css_text, visited):
+    cleaned = css_comment.sub('', css_text)
+
+    def _replace_import(match):
+        imp_bsn = getbsn(match.group(1))
+        if not imp_bsn or imp_bsn in visited:
+            return ''
+        imp_id = bk.basename_to_id(imp_bsn)
+        if not imp_id:
+            return ''
+        visited.add(imp_bsn)
+        try:
+            imp_text = bk.readfile(imp_id)
+        except Exception:
+            return ''
+        return _expand_css(bk, imp_text, visited)
+
+    return css_import.sub(_replace_import, cleaned)
+
+
+def _collect_rules(rules, bk, id2fmls, fml2ids, out_rules):
+    for rule in rules:
+        rtype = getattr(rule, 'type', None)
+        if rtype == getattr(rule, 'FONT_FACE_RULE', 5):
+            style = getattr(rule, 'style', None)
+            if not style or not style.fontFamily or not style.src:
+                continue
+            fam = _clean_family(style.fontFamily)
+            if not fam:
+                continue
+            urls = src_url.findall(style.src) or [style.src]
+            for u in urls:
+                fid = bk.basename_to_id(getbsn(u))
+                if fid:
+                    id2fmls.setdefault(fid, [])
+                    if fam not in id2fmls[fid]:
+                        id2fmls[fid].append(fam)
+                    fml2ids.setdefault(fam, [])
+                    if fid not in fml2ids[fam]:
+                        fml2ids[fam].append(fid)
+                    break
+        elif rtype == getattr(rule, 'STYLE_RULE', 1):
+            style = getattr(rule, 'style', None)
+            if style and style.fontFamily:
+                out_rules.append((
+                    rule.selectorText,
+                    style.fontFamily,
+                    bool(style.getPropertyPriority('font-family')),
+                ))
+        elif hasattr(rule, 'cssRules'):
+            _collect_rules(rule.cssRules, bk, id2fmls, fml2ids, out_rules)
+
+
+def _cff_to_ttf(tt):
+    if 'glyf' in tt or ('CFF ' not in tt and 'CFF2' not in tt):
+        return tt
+    glyph_order = tt.getGlyphOrder()
+    glyph_set = tt.getGlyphSet()
+    glyf = newTable('glyf')
+    glyf.glyphs = {}
+    glyf.glyphOrder = glyph_order
+    max_err = max(1.0, tt['head'].unitsPerEm / 1000.0) if 'head' in tt else 1.0
+    for gname in glyph_order:
+        tt_pen = TTGlyphPen(glyph_set)
+        cu2qu_pen = Cu2QuPen(tt_pen, max_err=max_err, reverse_direction=True)
+        glyph_set[gname].draw(cu2qu_pen)
+        glyph = tt_pen.glyph()
+        glyph.recalcBounds(glyf)
+        glyf.glyphs[gname] = glyph
+
+    tt['glyf'] = glyf
+    tt['loca'] = newTable('loca')
+    tt['maxp'] = maxp = newTable('maxp')
+    maxp.tableVersion = 0x00010000
+    maxp.maxZones = 1
+    maxp.maxTwilightPoints = 0
+    maxp.maxStorage = 0
+    maxp.maxFunctionDefs = 0
+    maxp.maxInstructionDefs = 0
+    maxp.maxStackElements = 0
+    maxp.maxSizeOfInstructions = 0
+    maxp.maxComponentElements = max(
+        (len(g.components) for g in glyf.glyphs.values() if g.isComposite()),
+        default=0,
+    )
+
+    for tag in ('CFF ', 'CFF2', 'VORG'):
+        if tag in tt:
+            del tt[tag]
+
+    if 'post' in tt:
+        post = tt['post']
+        post.formatType = 2.0
+        post.extraNames = []
+        post.mapping = {}
+    if 'head' in tt:
+        tt['head'].glyphDataFormat = 0
+
+    tt.recalcBBoxes = True
+    tt.sfntVersion = '\x00\x01\x00\x00'
+    return tt
+
+
+def subfont(bk):
+    _safe_print('\n字体子集化……')
+    parser = CSSParser(loglevel=logging.CRITICAL)
+    CSS, INLINE_STYLE, ID2FMLS, FML2IDS = {}, {}, {}, {}
+    ID2CMAP, GLYPH, ID2DATA, ID2MIME, FONT, CHANGED = {}, {}, {}, {}, {}, {}
+
+    for item in bk.manifest_iter():
+        if len(item) > 2:
+            ID2MIME[item[0]] = item[2]
+
+    for i in bk.css_iter():
+        bsn = getbsn(i[1])
+        CSS[bsn] = []
+        try:
+            expanded = _expand_css(bk, bk.readfile(i[0]), {bsn})
+            sheet = parser.parseString(expanded)
+            _collect_rules(sheet.cssRules, bk, ID2FMLS, FML2IDS, CSS[bsn])
+        except Exception as exc:
+            _safe_print('　-跳过样式表：【', bsn, '】（解析失败：', exc, '）')
+
+    # Collect @font-face & style rules from inline <style> blocks before pruning unused fonts
+    for i in bk.text_iter():
+        try:
+            xh = bk.readfile(i[0])
+            inline_css = ''.join(style_font.findall(xh))
+            if inline_css.strip():
+                INLINE_STYLE[i[0]] = []
+                sheet = parser.parseString(css_comment.sub('', inline_css))
+                _collect_rules(sheet.cssRules, bk, ID2FMLS, FML2IDS, INLINE_STYLE[i[0]])
+        except Exception as exc:
+            _safe_print('　-跳过内联样式：【', getbsn(i[1]), '】（解析失败：', exc, '）')
+
+    for i in bk.font_iter():
+        fid = i[0]
+        bsn = getbsn(i[1])
+        if fid in ID2FMLS:
+            try:
+                raw = bk.readfile(fid)
+            except Exception as exc:
+                _safe_print('　-跳过：【', bsn, '】（读取失败：', exc, '）')
+                continue
+            if not raw:
+                _safe_print('　-跳过：【', bsn, '】（空文件）')
+                continue
+            cmap = None
+            try:
+                tt = TTFont(BytesIO(raw))
+                try:
+                    cmap = set(tt.getBestCmap() or ())
+                finally:
+                    tt.close()
+                ID2DATA[fid] = raw
+            except Exception as tt_exc:
+                try:
+                    tc = TTCollection(BytesIO(raw))
+                    try:
+                        fc = tc.fonts[0]
+                        cmap = set(fc.getBestCmap() or ())
+                        buf = BytesIO()
+                        try:
+                            fc.save(buf)
+                            ID2DATA[fid] = buf.getvalue()
+                        finally:
+                            buf.close()
+                    finally:
+                        tc.close()
+                except Exception:
+                    _safe_print('　-跳过：【', bsn, '】（无法解析：', tt_exc, '）')
+                    continue
+            if cmap:
+                ID2CMAP[fid] = cmap
+                for fam in ID2FMLS[fid]:
+                    GLYPH.setdefault(fam, set()).update(cmap)
+        else:
+            _safe_print('　-删除：【', bsn, '】')
+            try:
+                bk.deletefile(fid)
+            except Exception as exc:
+                _safe_print('　-跳过删除：【', bsn, '】（', exc, '）')
+
+    fml_lookup = {k.lower(): k for k in GLYPH}
+    html_parser = HTMLParser(encoding='utf-8')
+
+    for i in bk.text_iter():
+        try:
+            xh = bk.readfile(i[0])
+            cleaned_html = html_clear.sub('', xh).encode('utf-8')
+            if not cleaned_html.strip():
+                continue
+            dom = document_fromstring(cleaned_html, parser=html_parser)
+        except Exception as exc:
+            _safe_print('　-跳过页面：【', getbsn(i[1]), '】（解析失败：', exc, '）')
+            continue
+        STYLE = []
+        for j in css_link.findall(xh):
+            linked = CSS.get(getbsn(j))
+            if linked:
+                STYLE.extend(linked)
+        inline_rules = INLINE_STYLE.get(i[0])
+        if inline_rules:
+            STYLE.extend(inline_rules)
+
+        ELEM = {}
+        for sel_text, fml, imp in STYLE:
+            for single_sel in _split_selectors(sel_text):
+                spec = _selector_specificity(single_sel, imp)
+                try:
+                    matched_nodes = dom.cssselect(single_sel, translator='xhtml')
+                except Exception:
+                    continue
+                for k in matched_nodes:
+                    if k not in ELEM or ELEM[k][2] <= spec:
+                        ELEM[k] = [{k} | set(k.iterdescendants()), fml, spec]
+
+        for j in dom.xpath('//*[@style]'):
+            style_attr = j.get('style') or ''
+            if 'font-family' not in style_attr.lower():
+                continue
+            m = line_font.search(style_attr)
+            if not m:
+                continue
+            fml, imp = m.groups()
+            spec = (1 if imp else 0, 1, 0, 0, 0)
+            if j not in ELEM or ELEM[j][2] <= spec:
+                ELEM[j] = [{j} | set(j.iterdescendants()), fml, spec]
+
+        # Traverse top-down so nearest ancestor's font-family is already resolved
+        for j in dom.iter():
+            if j not in ELEM:
+                continue
+            des, fml, _ = ELEM[j]
+            fams = _parse_families(fml)
+            has_inherit = any(f.lower() == 'inherit' for f in fams)
+            inherited = None
+            for k in j.iterancestors():
+                if k in ELEM:
+                    if has_inherit and inherited is None:
+                        inherited = ELEM[k][1]
+                    ELEM[k][0] -= des
+            if has_inherit and inherited is not None:
+                resolved = []
+                for f in fams:
+                    if f.lower() == 'inherit':
+                        resolved.extend(_parse_families(inherited))
+                    else:
+                        resolved.append(f)
+                ELEM[j][1] = ', '.join(resolved)
+
+        for j, (nodes, fml, _) in ELEM.items():
+            chain = []
+            for f in _parse_families(fml):
+                fl = f.lower()
+                if fl in _CSS_KEYWORDS:
+                    continue
+                canonical = fml_lookup.get(fl)
+                if canonical and canonical not in chain:
+                    chain.append(canonical)
+            if not chain:
+                continue
+            e = tuple(chain)
+            text = ''.join(''.join(k.xpath('./text()')) for k in nodes)
+            chars = white_clear.sub('', unescape(text))
+            if not chars:
+                continue
+            if e not in FONT:
+                FONT[e] = set()
+            FONT[e].update(ord(c) for c in chars)
+
+    HAS = {k: set() for k in GLYPH}
+    LOSS = {k: set() for k in GLYPH}
+    for chain, chars in FONT.items():
+        rem = set(chars)
+        for fname in chain:
+            if not rem:
+                break
+            matched = rem & GLYPH[fname]
+            if matched:
+                HAS[fname] |= matched
+                rem -= matched
+        if rem:
+            LOSS[chain[0]] |= rem
+
+    FID_HAS = {fid: set() for fid in ID2CMAP}
+    FID_LOSS = {fid: set() for fid in ID2CMAP}
+    for fam, fids in FML2IDS.items():
+        if fam not in GLYPH:
+            continue
+        fam_has = HAS[fam]
+        fam_loss = LOSS[fam]
+        for fid in fids:
+            if fid not in ID2CMAP:
+                continue
+            cmap = ID2CMAP[fid]
+            FID_HAS[fid] |= (fam_has & cmap)
+            FID_LOSS[fid] |= fam_loss | (fam_has - cmap)
+
+    subset_jobs = []
+    for fid in ID2CMAP:
+        has_chars = FID_HAS[fid]
+        loss_chars = FID_LOSS[fid]
+        bsn = bk.id_to_href(fid).rsplit('/', 1)[-1]
+        if loss_chars:
+            ll = len(loss_chars)
+            loss_str = ''.join(chr(j) for j in sorted(loss_chars))
+            _safe_print(
+                '　-缺字', str(ll), '个：【', bsn, '】=>【',
+                loss_str[:80], '】' if ll <= 80 else '】等',
+            )
+        elif not has_chars:
+            _safe_print('　-删除：【', bsn, '】')
+            try:
+                bk.deletefile(fid)
+            except Exception as exc:
+                _safe_print('　-跳过删除：【', bsn, '】（', exc, '）')
+        else:
+            hl = len(has_chars)
+            has_str = ''.join(chr(j) for j in sorted(has_chars))
+            keep = set(has_chars)
+            if 30340 in ID2CMAP[fid]:
+                keep.add(30340)
+            subset_jobs.append((fid, bsn, keep))
+            _safe_print(
+                '　+保留', str(hl), '个：【', bsn, '】=>【',
+                has_str[:80], '】' if hl <= 80 else '】等',
+            )
+    if subset_jobs:
+        pool = Pool()
+        try:
+            for fid, bsn, keep in subset_jobs:
+                CHANGED[(fid, bsn)] = pool.apply_async(sbf, args=(ID2DATA[fid], keep))
+        finally:
+            pool.close()
+            pool.join()
+
+    for (fid, bsn), file in sorted(CHANGED.items(), key=lambda x: len(x[0][1]), reverse=True):
+        try:
+            data = file.get()
+        except Exception as exc:
+            _safe_print('　-跳过：【', bsn, '】（子集化失败：', exc, '）')
+            continue
+        if not data:
+            _safe_print('　-跳过：【', bsn, '】（子集化结果为空）')
+            continue
+        n, f = bsn.rsplit('.', 1) if '.' in bsn else (bsn, '')
+        if f.lower() == 'ttf':
+            try:
+                bk.writefile(fid, data)
+            except Exception as exc:
+                _safe_print('　-跳过：【', bsn, '】（写回失败：', exc, '）')
+        else:
+            try:
+                orig_raw = bk.readfile(fid)
+            except Exception:
+                orig_raw = None
+            try:
+                bk.deletefile(fid)
+            except Exception as exc:
+                _safe_print('　-跳过：【', bsn, '】（删除原文件失败：', exc, '）')
+                continue
+            added_bsn = None
+            last_err = None
+            for _ in range(64):
+                nbsn = ''.join((n, '.ttf'))
+                try:
+                    bk.addfile(fid, nbsn, data, 'font/ttf')
+                    added_bsn = nbsn
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    n += '_'
+            if added_bsn is None:
+                _safe_print('　-跳过：【', bsn, '】（写回失败：', last_err, '）')
+                if orig_raw is not None:
+                    try:
+                        bk.addfile(fid, bsn, orig_raw, ID2MIME.get(fid))
+                    except Exception:
+                        pass
+                continue
+            fmt_pat = compile(
+                r'(?i)(url\([^)]*' + escape(added_bsn) + r'[^)]*\)\s*)format\([^)]*\)'
+            )
+            for j in bk.manifest_iter():
+                if j[2].endswith(('xhtml+xml', 'css')):
+                    try:
+                        inner = bk.readfile(j[0])
+                        if bsn in inner:
+                            updated = inner.replace(bsn, added_bsn)
+                            updated = fmt_pat.sub(r'\1format("truetype")', updated)
+                            bk.writefile(j[0], updated)
+                    except Exception as exc:
+                        _safe_print('　-跳过更新引用：【', getbsn(j[1]), '】（', exc, '）')
+
+
+def sbf(data, d):
+    opt = Options()
+    opt.layout_features = '*'
+    opt.glyph_names = True
+    opt.desubroutinize = True
+    opt.drop_tables = ['DSIG']
+    opt.flavor = None
+    buf_in = BytesIO(data)
+    font = load_font(buf_in, opt)
+    subsetter = Subsetter(opt)
+    subsetter.populate(unicodes=d)
+    subsetter.subset(font)
+    _cff_to_ttf(font)
+    font.flavor = None
+    out = BytesIO()
+    font.save(out)
+    font.close()
+    buf_in.close()
+    result = out.getvalue()
+    out.close()
+    return result

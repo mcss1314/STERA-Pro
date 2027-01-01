@@ -1,0 +1,559 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>panel</class>
+ <widget class="QWidget" name="panel">
+  <property name="windowModality">
+   <enum>Qt::ApplicationModal</enum>
+  </property>
+  <property name="enabled">
+   <bool>true</bool>
+  </property>
+  <property name="acceptDrops">
+   <bool>true</bool>
+  </property>
+  <property name="windowTitle">
+   <string>STERA-X</string>
+  </property>
+  <layout class="QVBoxLayout" name="main_layout">
+   <property name="spacing">
+    <number>12</number>
+   </property>
+   <property name="leftMargin">
+    <number>16</number>
+   </property>
+   <property name="topMargin">
+    <number>14</number>
+   </property>
+   <property name="rightMargin">
+    <number>16</number>
+   </property>
+   <property name="bottomMargin">
+    <number>16</number>
+   </property>
+   <item>
+    <layout class="QHBoxLayout" name="header_layout">
+     <property name="spacing">
+      <number>8</number>
+     </property>
+     <item>
+      <widget class="QLabel" name="header_title">
+       <property name="text">
+        <string>STERA-X</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="header_subtitle">
+       <property name="text">
+        <string>自动化书源处理</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer name="header_spacer">
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="sizeHint" stdset="0">
+        <size>
+         <width>40</width>
+         <height>20</height>
+        </size>
+       </property>
+      </spacer>
+     </item>
+     <item>
+      <widget class="QPushButton" name="to_content">
+       <property name="text">
+        <string>打开目录</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QPushButton" name="to_github">
+       <property name="text">
+        <string>访问主页</string>
+       </property>
+      </widget>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <layout class="QHBoxLayout" name="top_layout" stretch="1,0">
+     <property name="spacing">
+      <number>12</number>
+     </property>
+     <item>
+      <widget class="QGroupBox" name="func_option">
+       <property name="title">
+        <string>功能选项</string>
+       </property>
+       <layout class="QGridLayout" name="func_layout" columnstretch="1,1">
+        <property name="leftMargin">
+         <number>12</number>
+        </property>
+        <property name="topMargin">
+         <number>10</number>
+        </property>
+        <property name="rightMargin">
+         <number>12</number>
+        </property>
+        <property name="bottomMargin">
+         <number>10</number>
+        </property>
+        <property name="horizontalSpacing">
+         <number>18</number>
+        </property>
+        <property name="verticalSpacing">
+         <number>8</number>
+        </property>
+        <item row="0" column="0">
+         <widget class="QCheckBox" name="auto_check">
+          <property name="text">
+           <string>自动化处理</string>
+          </property>
+          <property name="checked">
+           <bool>true</bool>
+          </property>
+         </widget>
+        </item>
+        <item row="0" column="1">
+         <widget class="QCheckBox" name="t2s_check">
+          <property name="text">
+           <string>繁简转换</string>
+          </property>
+          <property name="checked">
+           <bool>true</bool>
+          </property>
+         </widget>
+        </item>
+        <item row="1" column="0">
+         <widget class="QCheckBox" name="sub_check">
+          <property name="text">
+           <string>字体子集化</string>
+          </property>
+          <property name="checked">
+           <bool>true</bool>
+          </property>
+         </widget>
+        </item>
+        <item row="1" column="1">
+         <widget class="QCheckBox" name="cps_check">
+          <property name="text">
+           <string>图片压缩</string>
+          </property>
+          <property name="checked">
+           <bool>true</bool>
+          </property>
+         </widget>
+        </item>
+       </layout>
+      </widget>
+     </item>
+     <item>
+      <layout class="QVBoxLayout" name="action_layout" stretch="2,1">
+       <property name="spacing">
+        <number>8</number>
+       </property>
+       <item>
+        <widget class="QPushButton" name="launch_start">
+         <property name="enabled">
+          <bool>false</bool>
+         </property>
+         <property name="sizePolicy">
+          <sizepolicy hsizetype="Minimum" vsizetype="Expanding">
+           <horstretch>0</horstretch>
+           <verstretch>0</verstretch>
+          </sizepolicy>
+         </property>
+         <property name="text">
+          <string>开始</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QPushButton" name="config_reset">
+         <property name="text">
+          <string>还原配置</string>
+         </property>
+        </widget>
+       </item>
+      </layout>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <widget class="QTabWidget" name="info_inputer">
+     <property name="currentIndex">
+      <number>0</number>
+     </property>
+     <property name="usesScrollButtons">
+      <bool>false</bool>
+     </property>
+     <widget class="QWidget" name="auto_option">
+      <attribute name="title">
+       <string>自动化选项</string>
+      </attribute>
+      <layout class="QHBoxLayout" name="auto_opt_layout" stretch="5,2">
+       <property name="spacing">
+        <number>12</number>
+       </property>
+       <property name="leftMargin">
+        <number>12</number>
+       </property>
+       <property name="topMargin">
+        <number>12</number>
+       </property>
+       <property name="rightMargin">
+        <number>12</number>
+       </property>
+       <property name="bottomMargin">
+        <number>12</number>
+       </property>
+       <item>
+        <widget class="QGroupBox" name="auto_flow">
+         <property name="title">
+          <string>自动化流程</string>
+         </property>
+         <layout class="QGridLayout" name="flow_layout" columnstretch="1,1,1,1,1,1,1">
+          <item row="0" column="0" alignment="Qt::AlignHCenter|Qt::AlignVCenter">
+           <widget class="QCheckBox" name="flow_class">
+            <property name="checked"><bool>true</bool></property>
+           </widget>
+          </item>
+          <item row="0" column="1" alignment="Qt::AlignHCenter|Qt::AlignVCenter">
+           <widget class="QCheckBox" name="flow_tag">
+            <property name="checked"><bool>true</bool></property>
+           </widget>
+          </item>
+          <item row="0" column="2" alignment="Qt::AlignHCenter|Qt::AlignVCenter">
+           <widget class="QCheckBox" name="flow_text">
+            <property name="checked"><bool>true</bool></property>
+           </widget>
+          </item>
+          <item row="0" column="3" alignment="Qt::AlignHCenter|Qt::AlignVCenter">
+           <widget class="QCheckBox" name="flow_title">
+            <property name="checked"><bool>true</bool></property>
+           </widget>
+          </item>
+          <item row="0" column="4" alignment="Qt::AlignHCenter|Qt::AlignVCenter">
+           <widget class="QCheckBox" name="flow_note">
+            <property name="checked"><bool>true</bool></property>
+           </widget>
+          </item>
+          <item row="0" column="5" alignment="Qt::AlignHCenter|Qt::AlignVCenter">
+           <widget class="QCheckBox" name="flow_image">
+            <property name="checked"><bool>true</bool></property>
+           </widget>
+          </item>
+          <item row="0" column="6" alignment="Qt::AlignHCenter|Qt::AlignVCenter">
+           <widget class="QCheckBox" name="flow_page">
+            <property name="checked"><bool>true</bool></property>
+           </widget>
+          </item>
+          <item row="1" column="0" alignment="Qt::AlignHCenter|Qt::AlignTop">
+           <widget class="QLabel" name="label_class">
+            <property name="text"><string>样
+式
+整
+理</string></property>
+            <property name="alignment"><set>Qt::AlignHCenter|Qt::AlignTop</set></property>
+           </widget>
+          </item>
+          <item row="1" column="1" alignment="Qt::AlignHCenter|Qt::AlignTop">
+           <widget class="QLabel" name="label_tag">
+            <property name="text"><string>标
+签
+规
+范</string></property>
+            <property name="alignment"><set>Qt::AlignHCenter|Qt::AlignTop</set></property>
+           </widget>
+          </item>
+          <item row="1" column="2" alignment="Qt::AlignHCenter|Qt::AlignTop">
+           <widget class="QLabel" name="label_text">
+            <property name="text"><string>文
+本
+处
+理</string></property>
+            <property name="alignment"><set>Qt::AlignHCenter|Qt::AlignTop</set></property>
+           </widget>
+          </item>
+          <item row="1" column="3" alignment="Qt::AlignHCenter|Qt::AlignTop">
+           <widget class="QLabel" name="label_title">
+            <property name="text"><string>章
+节
+重
+构</string></property>
+            <property name="alignment"><set>Qt::AlignHCenter|Qt::AlignTop</set></property>
+           </widget>
+          </item>
+          <item row="1" column="4" alignment="Qt::AlignHCenter|Qt::AlignTop">
+           <widget class="QLabel" name="label_note">
+            <property name="text"><string>注
+释
+生
+成</string></property>
+            <property name="alignment"><set>Qt::AlignHCenter|Qt::AlignTop</set></property>
+           </widget>
+          </item>
+          <item row="1" column="5" alignment="Qt::AlignHCenter|Qt::AlignTop">
+           <widget class="QLabel" name="label_image">
+            <property name="text"><string>图
+片
+版
+式</string></property>
+            <property name="alignment"><set>Qt::AlignHCenter|Qt::AlignTop</set></property>
+           </widget>
+          </item>
+          <item row="1" column="6" alignment="Qt::AlignHCenter|Qt::AlignTop">
+           <widget class="QLabel" name="label_page">
+            <property name="text"><string>页
+面
+复
+查</string></property>
+            <property name="alignment"><set>Qt::AlignHCenter|Qt::AlignTop</set></property>
+           </widget>
+          </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
+        <widget class="QGroupBox" name="auto_func">
+         <property name="title">
+          <string>附加功能</string>
+         </property>
+         <layout class="QVBoxLayout" name="auto_func_layout">
+          <property name="spacing">
+           <number>6</number>
+          </property>
+          <item>
+           <widget class="QCheckBox" name="chk_check">
+            <property name="text"><string>样式检查</string></property>
+            <property name="checked"><bool>true</bool></property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="tem_check">
+            <property name="text"><string>生成标准模板</string></property>
+            <property name="checked"><bool>true</bool></property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="del_check">
+            <property name="text"><string>清理多余文件</string></property>
+            <property name="checked"><bool>true</bool></property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="orig_check">
+            <property name="text"><string>按照原版处理</string></property>
+            <property name="checked"><bool>false</bool></property>
+           </widget>
+          </item>
+         </layout>
+        </widget>
+       </item>
+      </layout>
+     </widget>
+     <widget class="QWidget" name="book_info">
+      <attribute name="title">
+       <string>书籍信息</string>
+      </attribute>
+      <layout class="QGridLayout" name="book_layout" columnstretch="0,1">
+       <property name="leftMargin"><number>14</number></property>
+       <property name="topMargin"><number>14</number></property>
+       <property name="rightMargin"><number>14</number></property>
+       <property name="bottomMargin"><number>14</number></property>
+       <property name="horizontalSpacing"><number>10</number></property>
+       <property name="verticalSpacing"><number>10</number></property>
+       <item row="0" column="0">
+        <widget class="QLabel" name="lable_title">
+         <property name="text"><string>书名</string></property>
+         <property name="alignment"><set>Qt::AlignRight|Qt::AlignVCenter</set></property>
+        </widget>
+       </item>
+       <item row="0" column="1">
+        <layout class="QHBoxLayout" name="title_row" stretch="3,1">
+         <property name="spacing"><number>8</number></property>
+         <item>
+          <widget class="QLineEdit" name="title">
+           <property name="placeholderText"><string>标题（必填）</string></property>
+           <property name="clearButtonEnabled"><bool>true</bool></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QLineEdit" name="volume">
+           <property name="placeholderText"><string>卷号</string></property>
+           <property name="clearButtonEnabled"><bool>true</bool></property>
+          </widget>
+         </item>
+        </layout>
+       </item>
+       <item row="1" column="0">
+        <widget class="QLabel" name="lable_subtitle">
+         <property name="text"><string>副标题</string></property>
+         <property name="alignment"><set>Qt::AlignRight|Qt::AlignVCenter</set></property>
+        </widget>
+       </item>
+       <item row="1" column="1">
+        <widget class="QLineEdit" name="subtitle">
+         <property name="placeholderText"><string>副标题</string></property>
+         <property name="clearButtonEnabled"><bool>true</bool></property>
+        </widget>
+       </item>
+       <item row="2" column="0">
+        <widget class="QLabel" name="lable_isbn">
+         <property name="text"><string>ISBN</string></property>
+         <property name="alignment"><set>Qt::AlignRight|Qt::AlignVCenter</set></property>
+        </widget>
+       </item>
+       <item row="2" column="1">
+        <layout class="QHBoxLayout" name="isbn_row" stretch="3,2">
+         <property name="spacing"><number>8</number></property>
+         <item>
+          <widget class="QLineEdit" name="isbn">
+           <property name="inputMethodHints"><set>Qt::ImhDigitsOnly|Qt::ImhPreferNumbers</set></property>
+           <property name="placeholderText"><string>13位数字（必填）</string></property>
+           <property name="clearButtonEnabled"><bool>true</bool></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="from_opf">
+           <property name="text"><string>从OPF中获取</string></property>
+          </widget>
+         </item>
+        </layout>
+       </item>
+      </layout>
+     </widget>
+     <widget class="QWidget" name="edit_info">
+      <attribute name="title">
+       <string>制作信息</string>
+      </attribute>
+      <layout class="QGridLayout" name="edit_layout" columnstretch="0,1,0,1">
+       <property name="leftMargin"><number>14</number></property>
+       <property name="topMargin"><number>14</number></property>
+       <property name="rightMargin"><number>14</number></property>
+       <property name="bottomMargin"><number>14</number></property>
+       <property name="horizontalSpacing"><number>10</number></property>
+       <property name="verticalSpacing"><number>10</number></property>
+       <item row="0" column="0">
+        <widget class="QLabel" name="lable_writer">
+         <property name="text"><string>作者</string></property>
+         <property name="alignment"><set>Qt::AlignRight|Qt::AlignVCenter</set></property>
+        </widget>
+       </item>
+       <item row="0" column="1">
+        <widget class="QLineEdit" name="writer">
+         <property name="placeholderText"><string>（必填）</string></property>
+         <property name="clearButtonEnabled"><bool>true</bool></property>
+        </widget>
+       </item>
+       <item row="0" column="2">
+        <widget class="QLabel" name="lable_painter">
+         <property name="text"><string>插画</string></property>
+         <property name="alignment"><set>Qt::AlignRight|Qt::AlignVCenter</set></property>
+        </widget>
+       </item>
+       <item row="0" column="3">
+        <widget class="QLineEdit" name="painter">
+         <property name="placeholderText"><string>（必填）</string></property>
+         <property name="clearButtonEnabled"><bool>true</bool></property>
+        </widget>
+       </item>
+       <item row="1" column="0">
+        <widget class="QLabel" name="lable_translator">
+         <property name="text"><string>译者</string></property>
+         <property name="alignment"><set>Qt::AlignRight|Qt::AlignVCenter</set></property>
+        </widget>
+       </item>
+       <item row="1" column="1">
+        <widget class="QLineEdit" name="translator">
+         <property name="placeholderText"><string>（必填）</string></property>
+         <property name="clearButtonEnabled"><bool>true</bool></property>
+        </widget>
+       </item>
+       <item row="1" column="2">
+        <widget class="QLabel" name="lable_introducer">
+         <property name="text"><string>图源</string></property>
+         <property name="alignment"><set>Qt::AlignRight|Qt::AlignVCenter</set></property>
+        </widget>
+       </item>
+       <item row="1" column="3">
+        <widget class="QLineEdit" name="introducer">
+         <property name="placeholderText"><string>（必填）</string></property>
+         <property name="clearButtonEnabled"><bool>true</bool></property>
+        </widget>
+       </item>
+       <item row="2" column="0">
+        <widget class="QLabel" name="lable_inputer">
+         <property name="text"><string>录入</string></property>
+         <property name="alignment"><set>Qt::AlignRight|Qt::AlignVCenter</set></property>
+        </widget>
+       </item>
+       <item row="2" column="1">
+        <widget class="QLineEdit" name="inputer">
+         <property name="placeholderText"><string>（必填）</string></property>
+         <property name="clearButtonEnabled"><bool>true</bool></property>
+        </widget>
+       </item>
+       <item row="2" column="2">
+        <widget class="QLabel" name="lable_epuber">
+         <property name="text"><string>EPUB</string></property>
+         <property name="alignment"><set>Qt::AlignRight|Qt::AlignVCenter</set></property>
+        </widget>
+       </item>
+       <item row="2" column="3">
+        <widget class="QLineEdit" name="epuber">
+         <property name="placeholderText"><string>（必填）</string></property>
+         <property name="clearButtonEnabled"><bool>true</bool></property>
+        </widget>
+       </item>
+       <item row="3" column="0" colspan="4">
+        <widget class="QPushButton" name="from_colophon">
+         <property name="text"><string>从版權頁获取</string></property>
+        </widget>
+       </item>
+      </layout>
+     </widget>
+     <widget class="QWidget" name="summary_inputer">
+      <attribute name="title">
+       <string>简介文本</string>
+      </attribute>
+      <layout class="QVBoxLayout" name="summary_layout">
+       <property name="leftMargin"><number>14</number></property>
+       <property name="topMargin"><number>14</number></property>
+       <property name="rightMargin"><number>14</number></property>
+       <property name="bottomMargin"><number>14</number></property>
+       <item>
+        <widget class="QTextEdit" name="summary">
+         <property name="acceptDrops"><bool>true</bool></property>
+         <property name="verticalScrollBarPolicy"><enum>Qt::ScrollBarAsNeeded</enum></property>
+         <property name="horizontalScrollBarPolicy"><enum>Qt::ScrollBarAlwaysOff</enum></property>
+         <property name="tabChangesFocus"><bool>true</bool></property>
+         <property name="acceptRichText"><bool>false</bool></property>
+         <property name="placeholderText"><string>（若留空则不生成简介页）</string></property>
+        </widget>
+       </item>
+      </layout>
+     </widget>
+    </widget>
+   </item>
+  </layout>
+ </widget>
+ <resources/>
+ <connections>
+  <connection>
+   <sender>auto_check</sender>
+   <signal>toggled(bool)</signal>
+   <receiver>info_inputer</receiver>
+   <slot>setVisible(bool)</slot>
+  </connection>
+  <connection>
+   <sender>auto_check</sender>
+   <signal>toggled(bool)</signal>
+   <receiver>info_inputer</receiver>
+   <slot>setEnabled(bool)</slot>
+  </connection>
+ </connections>
+</ui>
