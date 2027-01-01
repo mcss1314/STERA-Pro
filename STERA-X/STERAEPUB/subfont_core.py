@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 import logging
+import os
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from html import unescape
-from multiprocessing import Pool
 from sys import stdout
+from urllib.parse import quote, unquote
 from css_parser import CSSParser
 from fontTools.pens.cu2quPen import Cu2QuPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
@@ -94,7 +96,7 @@ def _expand_css(bk, css_text, visited):
         imp_bsn = getbsn(match.group(1))
         if not imp_bsn or imp_bsn in visited:
             return ''
-        imp_id = bk.basename_to_id(imp_bsn)
+        imp_id = bk.basename_to_id(imp_bsn) or bk.basename_to_id(unquote(imp_bsn))
         if not imp_id:
             return ''
         visited.add(imp_bsn)
@@ -119,7 +121,8 @@ def _collect_rules(rules, bk, id2fmls, fml2ids, out_rules):
                 continue
             urls = src_url.findall(style.src) or [style.src]
             for u in urls:
-                fid = bk.basename_to_id(getbsn(u))
+                ubsn = getbsn(u)
+                fid = bk.basename_to_id(ubsn) or bk.basename_to_id(unquote(ubsn))
                 if fid:
                     id2fmls.setdefault(fid, [])
                     if fam not in id2fmls[fid]:
@@ -285,7 +288,8 @@ def subfont(bk):
             continue
         STYLE = []
         for j in css_link.findall(xh):
-            linked = CSS.get(getbsn(j))
+            jbsn = getbsn(j)
+            linked = CSS.get(jbsn) or CSS.get(unquote(jbsn))
             if linked:
                 STYLE.extend(linked)
         inline_rules = INLINE_STYLE.get(i[0])
@@ -416,17 +420,16 @@ def subfont(bk):
                 has_str[:80], '】' if hl <= 80 else '】等',
             )
     if subset_jobs:
-        pool = Pool()
-        try:
+        max_workers = max(1, min(os.cpu_count() or 4, 8, len(subset_jobs)))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
             for fid, bsn, keep in subset_jobs:
-                CHANGED[(fid, bsn)] = pool.apply_async(sbf, args=(ID2DATA[fid], keep))
-        finally:
-            pool.close()
-            pool.join()
+                CHANGED[(fid, bsn)] = pool.submit(sbf, ID2DATA[fid], keep)
 
-    for (fid, bsn), file in sorted(CHANGED.items(), key=lambda x: len(x[0][1]), reverse=True):
+    existing_ids = {item[0] for item in bk.manifest_iter()}
+    font_renames = {}
+    for (fid, bsn), fut in sorted(CHANGED.items(), key=lambda x: len(x[0][1]), reverse=True):
         try:
-            data = file.get()
+            data = fut.result()
         except Exception as exc:
             _safe_print('　-跳过：【', bsn, '】（子集化失败：', exc, '）')
             continue
@@ -449,12 +452,18 @@ def subfont(bk):
             except Exception as exc:
                 _safe_print('　-跳过：【', bsn, '】（删除原文件失败：', exc, '）')
                 continue
+            new_fid = f"{fid}_ttf"
+            id_idx = 1
+            while new_fid in existing_ids:
+                new_fid = f"{fid}_ttf_{id_idx}"
+                id_idx += 1
             added_bsn = None
             last_err = None
             for _ in range(64):
                 nbsn = ''.join((n, '.ttf'))
                 try:
-                    bk.addfile(fid, nbsn, data, 'font/ttf')
+                    bk.addfile(new_fid, nbsn, data, 'font/ttf')
+                    existing_ids.add(new_fid)
                     added_bsn = nbsn
                     break
                 except Exception as exc:
@@ -468,19 +477,47 @@ def subfont(bk):
                     except Exception:
                         pass
                 continue
-            fmt_pat = compile(
-                r'(?i)(url\([^)]*' + escape(added_bsn) + r'[^)]*\)\s*)format\([^)]*\)'
-            )
-            for j in bk.manifest_iter():
-                if j[2].endswith(('xhtml+xml', 'css')):
-                    try:
-                        inner = bk.readfile(j[0])
-                        if bsn in inner:
-                            updated = inner.replace(bsn, added_bsn)
-                            updated = fmt_pat.sub(r'\1format("truetype")', updated)
-                            bk.writefile(j[0], updated)
-                    except Exception as exc:
-                        _safe_print('　-跳过更新引用：【', getbsn(j[1]), '】（', exc, '）')
+            font_renames[bsn] = added_bsn
+
+    if font_renames:
+        css_url_pat = compile(r'(?i)(url\(\s*)(["\']?)([^)"\']+)\2(\s*\))')
+        ordered = sorted(font_renames.items(), key=lambda kv: len(kv[0]), reverse=True)
+        url_pats = []
+        for old_bsn, new_bsn in ordered:
+            cands = [old_bsn]
+            enc_old = quote(old_bsn, safe='')
+            if enc_old != old_bsn:
+                cands.append(enc_old)
+            alt = '|'.join(escape(c) for c in cands)
+            url_pats.append((
+                compile(r'(?<=^|/)(?:' + alt + r')(?=$|[?#])'),
+                quote(new_bsn, safe=''),
+                compile(r'(?i)(url\([^)]*' + escape(quote(new_bsn, safe='')) + r'[^)]*\)\s*)format\([^)]*\)'),
+            ))
+
+        def _rewrite_font_urls(text):
+            def _sub_u(m):
+                u = m.group(3)
+                for pat, rep, _ in url_pats:
+                    u = pat.sub(rep, u)
+                return m.group(1) + m.group(2) + u + m.group(2) + m.group(4)
+
+            updated = css_url_pat.sub(_sub_u, text)
+            for _, _, fpat in url_pats:
+                updated = fpat.sub(r'\1format("truetype")', updated)
+            return updated
+
+        for j in bk.manifest_iter():
+            if j[2].endswith(('xhtml+xml', 'css')):
+                try:
+                    inner = bk.readfile(j[0])
+                    if not inner:
+                        continue
+                    updated = _rewrite_font_urls(inner)
+                    if updated != inner:
+                        bk.writefile(j[0], updated)
+                except Exception as exc:
+                    _safe_print('　-跳过更新引用：【', getbsn(j[1]), '】（', exc, '）')
 
 
 def sbf(data, d):
@@ -492,6 +529,9 @@ def sbf(data, d):
     opt.flavor = None
     buf_in = BytesIO(data)
     font = load_font(buf_in, opt)
+    # 清除 OpenType 规范保留位 (bits 123..127)，避免内嵌 fontTools 4.39.4 在 recalcUnicodeRanges 时抛 ValueError
+    if 'OS/2' in font and hasattr(font['OS/2'], 'ulUnicodeRange4'):
+        font['OS/2'].ulUnicodeRange4 &= 0x07FFFFFF
     subsetter = Subsetter(opt)
     subsetter.populate(unicodes=d)
     subsetter.subset(font)

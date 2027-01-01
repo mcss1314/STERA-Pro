@@ -188,7 +188,7 @@ def _build_aside_html(note_num, note_text):
         f'<aside epub:type="footnote" id="note{nid}">\n'
         f'<a href="#note_ref{nid}">\n'
         f'<ol class="duokan-footnote-content">\n'
-        f'<li class="duokan-footnote-item" id="note{nid}" value="{nid}">\n'
+        f'<li class="duokan-footnote-item" value="{nid}">\n'
         f'<p>{body_text}</p>\n'
         f'</li>\n'
         f'</ol>\n'
