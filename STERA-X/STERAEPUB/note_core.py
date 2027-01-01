@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+from bisect import bisect_right
+from functools import lru_cache
 from html import escape as html_escape, unescape
 from urllib.parse import unquote
 from regex import compile, escape as re_escape
@@ -13,6 +15,12 @@ _EXISTING_NOTE_ID_PAT = compile(r'(?i)\bid\s*=\s*["\']note(\d+)["\']')
 _ASIDE_OPEN_PAT = compile(r'(?i)<aside\b[^>]*>')
 _NOTE_OPEN_PAT = compile(r'(?i)<note\b[^>]*>')
 _BLOCK_OPEN_PAT = compile(r'(?i)<(p|h[1-6]|li|dd|aside|div|blockquote)\b[^>]*>')
+_BLOCK_ANY_PAT = compile(r'(?i)<(/?)(p|h[1-6]|li|dd|aside|div|blockquote)(?=[\s/>])[^>]*>')
+_P_ANY_PAT = compile(r'(?i)<(/?)p(?=[\s/>])[^>]*>')
+_ELEM_WITH_ID_PAT = compile(
+    r'(?i)<([A-Za-z][A-Za-z0-9:_-]*)\b[^>]*\bid\s*=\s*(?:"\s*([^"\s]+)\s*"|\'\s*([^\'\s]+)\s*\')[^>]*>'
+)
+_ANY_ID_VAL_PAT = compile(r'(?i)\bid\s*=\s*(?:"\s*([^"\s]+)\s*"|\'\s*([^\'\s]+)\s*\')')
 _FORBIDDEN_DIV_CHILD_PAT = compile(r'(?i)<(?:div|section|article|table|ul|ol|blockquote)\b')
 _P_TAG_PAT = compile(r'(?i)<p\b')
 _MEDIA_TAG_PAT = compile(r'(?i)<(?:img|svg)\b')
@@ -33,7 +41,7 @@ _OUTER_PAREN_NOTE_PAT = compile(r'^（([※﹡*\s　]*[譯译編编]?[註注][\s
 
 # Empty wrapper cleanup around exact deletion sites
 _OPEN_EMPTY_WRAP_PAT = compile(r'(?i)<(ol|ul|dl|li|dd|div|section|aside)(?:(?!\bid\s*=)[^>])*>[\s　]*$')
-_CLOSE_EMPTY_WRAP_PAT = compile(r'(?i)^[\s　]*</(ol|ul|dl|li|dd|div|section|aside)>[ \t]*\n?')
+_CLOSE_EMPTY_WRAP_PAT = compile(r'(?i)[\s　]*</(ol|ul|dl|li|dd|div|section|aside)>[ \t]*\n?')
 
 # Footnote reference patterns (must contain non-empty #fragment and exclude already-converted duokan-footnote)
 _ENDNOTE_REF_PAT = compile(
@@ -77,10 +85,15 @@ _PREV_P_CLOSE_PAT = compile(r'(?is)(</(?:p|h[1-6])>)([\s　]*)$')
 _EMPTY_PARA_PAT = compile(r'(?is)^<p\b[^>]*>(.*?)</p>$')
 
 
+@lru_cache(maxsize=64)
+def _tag_balance_pat(tag_lower):
+    return compile(r'(?i)<(/?)' + re_escape(tag_lower) + r'(?=[\s/>])[^>]*>')
+
+
 def _find_balanced_element(html, tag, start_pos, open_end_pos):
     if html[open_end_pos - 2:open_end_pos] == '/>':
         return start_pos, open_end_pos
-    pat = compile(r'(?i)<(/?)' + re_escape(tag) + r'(?=[\s/>])[^>]*>')
+    pat = _tag_balance_pat(tag.lower())
     depth = 1
     for m in pat.finditer(html, open_end_pos):
         if m.group(1):
@@ -109,10 +122,31 @@ def _collect_tag_spans(html, open_pat, tag_name):
 
 
 def _inside_any(pos, spans):
-    for s, e in spans:
-        if s <= pos < e:
-            return True
-    return False
+    """在已排序不重叠区间列表中二分判定 pos 是否落入任意区间（O(log M)）"""
+    if not spans:
+        return False
+    idx = bisect_right(spans, (pos, 1 << 60)) - 1
+    return idx >= 0 and spans[idx][0] <= pos < spans[idx][1]
+
+
+def _index_blocks(body):
+    """单遍 O(N) 栈扫描索引全部平衡块级标签区间，取代 O(N*K) 从头重扫"""
+    stacks = {}
+    blocks = []
+    for m in _BLOCK_ANY_PAT.finditer(body):
+        closing = bool(m.group(1))
+        tag = m.group(2).lower()
+        if not closing:
+            if m.group(0).endswith('/>'):
+                blocks.append((m.start(), m.end(), tag))
+            else:
+                stacks.setdefault(tag, []).append(m.start())
+        else:
+            st = stacks.get(tag)
+            if st:
+                blocks.append((st.pop(), m.end(), tag))
+    blocks.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+    return blocks
 
 
 def _has_balanced_inline_tags(html):
@@ -197,16 +231,33 @@ def _build_aside_html(note_num, note_text):
     )
 
 
-def _find_enclosing_block(body, target_start, target_end, allowed_tags=None):
+def _find_enclosing_block(body, target_start, target_end, allowed_tags=None, blocks=None):
+    if blocks is None:
+        best = None
+        for m in _BLOCK_OPEN_PAT.finditer(body, 0, target_start + 1):
+            tag = m.group(1).lower()
+            if allowed_tags is not None and tag not in allowed_tags:
+                continue
+            span = _find_balanced_element(body, tag, m.start(), m.end())
+            if span and span[0] <= target_start and span[1] >= target_end:
+                if best is None or (span[1] - span[0]) < (best[2] - best[1]):
+                    best = (tag, span[0], span[1])
+        return best
+
+    # 利用预索引块列表做快速范围查找
     best = None
-    for m in _BLOCK_OPEN_PAT.finditer(body, 0, target_start + 1):
-        tag = m.group(1).lower()
-        if allowed_tags is not None and tag not in allowed_tags:
+    best_len = 1 << 60
+    limit = bisect_right(blocks, (target_start, 1 << 60, ''))
+    for i in range(limit - 1, -1, -1):
+        bs, be, btag = blocks[i]
+        if be < target_end:
             continue
-        span = _find_balanced_element(body, tag, m.start(), m.end())
-        if span and span[0] <= target_start and span[1] >= target_end:
-            if best is None or (span[1] - span[0]) < (best[2] - best[1]):
-                best = (tag, span[0], span[1])
+        if allowed_tags is not None and btag not in allowed_tags:
+            continue
+        blen = be - bs
+        if blen < best_len:
+            best = (btag, bs, be)
+            best_len = blen
     return best
 
 
@@ -219,7 +270,6 @@ def _reorder_asides_in_note(note_html):
     if len(aside_spans) <= 1:
         return note_html
 
-    # Extract order of footnote refs from non-aside part
     first_aside = aside_spans[0][0]
     head_part = inner[:first_aside].rstrip()
     ref_order = _SUP_HREF_NOTE_PAT.findall(head_part)
@@ -237,88 +287,147 @@ def _reorder_asides_in_note(note_html):
     return f'{m_open.group(0)}\n{rebuilt.strip()}\n</note>'
 
 
-def _render_placeholders_in_body(body, notes_by_token):
-    """Replace placeholder tokens with <sup> and wrap/update enclosing block in <note> + <aside>."""
-    if not notes_by_token:
-        return body
+def _merge_standalone_paras(text):
+    """单遍 O(N) 合并仅含注释占位符的独立 <p> 到前一段 </p> / </h1-6> 或前一 </note> 内"""
+    # 线性收集全部独立纯占位符 <p> 区间
+    p_stack = []
+    standalone = []
+    for m in _P_ANY_PAT.finditer(text):
+        if not m.group(1):
+            if not m.group(0).endswith('/>'):
+                p_stack.append(m.start())
+        elif p_stack:
+            ps = p_stack.pop()
+            pe = m.end()
+            if p_stack:
+                continue
+            p_html = text[ps:pe]
+            if '\x00STERA_NOTE_' not in p_html or _MEDIA_TAG_PAT.search(p_html):
+                continue
+            m_inner = _EMPTY_PARA_PAT.match(p_html)
+            if not m_inner:
+                continue
+            inner = m_inner.group(1)
+            tokens = _PLACEHOLDER_PAT.findall(inner)
+            if not tokens:
+                continue
+            stripped = _TAG_PAT.sub('', _PLACEHOLDER_PAT.sub('', inner)).strip(' \t\r\n　')
+            if not stripped:
+                standalone.append((ps, pe, ''.join(f'\x00STERA_NOTE_{t}\x00' for t in tokens)))
 
-    # First merge any standalone empty <p> containing only placeholder(s) into previous <p>/<h1-6>
-    def _merge_standalone_paras(text):
-        changed = True
-        while changed:
-            changed = False
-            for m in _BLOCK_OPEN_PAT.finditer(text):
-                tag = m.group(1).lower()
-                if tag != 'p':
-                    continue
-                span = _find_balanced_element(text, 'p', m.start(), m.end())
-                if not span:
-                    continue
-                p_html = text[span[0]:span[1]]
-                if '\x00STERA_NOTE_' not in p_html or _MEDIA_TAG_PAT.search(p_html):
-                    continue
-                m_inner = _EMPTY_PARA_PAT.match(p_html)
-                if not m_inner:
-                    continue
-                inner = m_inner.group(1)
-                tokens = _PLACEHOLDER_PAT.findall(inner)
-                if not tokens:
-                    continue
-                stripped = _TAG_PAT.sub('', _PLACEHOLDER_PAT.sub('', inner)).strip(' \t\r\n　')
-                if stripped:
-                    continue
-                # Standalone note-only paragraph: merge into previous </p> or </h1-6> (or inside previous </note>)
-                before = text[:span[0]]
-                after = text[span[1]:]
-                if after.startswith('\n'):
-                    after = after[1:]
-                token_str = ''.join(f'\x00STERA_NOTE_{t}\x00' for t in tokens)
+    if not standalone:
+        return text
 
-                m_prev = _PREV_P_CLOSE_PAT.search(before)
-                if m_prev:
-                    ins = m_prev.start(1)
-                    text = before[:ins] + token_str + before[ins:] + after
-                    changed = True
-                    break
-                # Previous block might already be a </note>
-                note_spans = _collect_tag_spans(before, _NOTE_OPEN_PAT, 'note')
-                if note_spans and not before[note_spans[-1][1]:].strip():
+    # 顺序构建输出分段；仅在局部尾段插入 token_str，消除 O(K^2) 整串重扫与复制
+    out_chunks = []
+    cursor = 0
+    for ps, pe, token_str in standalone:
+        if ps > cursor:
+            out_chunks.append(text[cursor:ps])
+
+        # 找到最后一个非空白分片尝试合入
+        target_idx = len(out_chunks) - 1
+        while target_idx >= 0 and not out_chunks[target_idx].strip():
+            target_idx -= 1
+
+        merged = False
+        if target_idx >= 0:
+            tail = ''.join(out_chunks[target_idx:])
+            m_prev = _PREV_P_CLOSE_PAT.search(tail)
+            if m_prev:
+                ins = m_prev.start(1)
+                out_chunks[target_idx:] = [tail[:ins] + token_str + tail[ins:]]
+                merged = True
+            elif tail.rstrip().lower().endswith('</note>'):
+                # 定位该 </note> 对应的 <note...> 片段（只回溯到包含 <note 的分片）
+                note_idx = target_idx
+                joined = tail
+                while note_idx > 0 and '<note' not in joined.lower():
+                    note_idx -= 1
+                    joined = out_chunks[note_idx] + joined
+                note_spans = _collect_tag_spans(joined, _NOTE_OPEN_PAT, 'note')
+                if note_spans and not joined[note_spans[-1][1]:].strip():
                     ns, ne = note_spans[-1]
-                    note_blk = before[ns:ne]
-                    # Find last </p> or </h1-6> before the first <aside> inside that <note>
+                    note_blk = joined[ns:ne]
                     aside_in_note = _collect_tag_spans(note_blk, _ASIDE_OPEN_PAT, 'aside')
                     cut = aside_in_note[0][0] if aside_in_note else len(note_blk) - 7
                     m_np = _PREV_P_CLOSE_PAT.search(note_blk[:cut])
                     if m_np:
                         ins = ns + m_np.start(1)
-                        text = before[:ins] + token_str + before[ins:] + after
-                        changed = True
-                        break
+                        out_chunks[note_idx:] = [joined[:ins] + token_str + joined[ins:]]
+                        merged = True
+
+        if merged:
+            cursor = pe + 1 if text[pe:pe + 1] == '\n' else pe
+        else:
+            out_chunks.append(text[ps:pe])
+            cursor = pe
+
+    if cursor < len(text):
+        out_chunks.append(text[cursor:])
+    return ''.join(out_chunks)
+
+
+def _apply_edits_linear(text, edits):
+    """按升序区间单遍 O(N) 拼接替换结果，取代循环切片复制"""
+    if not edits:
         return text
+    out = []
+    cursor = 0
+    for s, e, rep in edits:
+        if s > cursor:
+            out.append(text[cursor:s])
+        out.append(rep)
+        cursor = e
+    if cursor < len(text):
+        out.append(text[cursor:])
+    return ''.join(out)
+
+
+def _render_placeholders_in_body(body, notes_by_token):
+    """Replace placeholder tokens with <sup> and wrap/update enclosing block in <note> + <aside>."""
+    if not notes_by_token:
+        return body
 
     body = _merge_standalone_paras(body)
 
-    # Locate enclosing <note> or leaf block for every placeholder
     note_spans = _collect_tag_spans(body, _NOTE_OPEN_PAT, 'note')
+    blocks = _index_blocks(body)
 
-    # Group placeholder tokens by their enclosing container span
-    containers = {}  # (is_note, start, end) -> list of (match_start, token_id)
+    # 扫描线 O(N + M + K * depth) 定位每个占位符的最小外层容器
+    containers = {}
+    ni = 0
+    n_notes = len(note_spans)
+    bi = 0
+    n_blocks = len(blocks)
+    active = []
+
     for m in _PLACEHOLDER_PAT.finditer(body):
         tok_id = int(m.group(1))
         pos, end = m.start(), m.end()
-        enclosing_note = None
-        for ns, ne in note_spans:
-            if ns <= pos < ne:
-                enclosing_note = (ns, ne)
-                break
-        if enclosing_note:
-            key = (True, enclosing_note[0], enclosing_note[1])
+
+        while ni < n_notes and note_spans[ni][1] <= pos:
+            ni += 1
+        if ni < n_notes and note_spans[ni][0] <= pos < note_spans[ni][1]:
+            key = (True, note_spans[ni][0], note_spans[ni][1])
         else:
-            blk = _find_enclosing_block(body, pos, end)
-            if blk:
-                key = (False, blk[1], blk[2])
+            while bi < n_blocks and blocks[bi][0] <= pos:
+                if blocks[bi][1] > pos:
+                    active.append(blocks[bi])
+                bi += 1
+            if active:
+                active = [b for b in active if b[1] > pos]
+            best = None
+            best_len = 1 << 60
+            for bs, be, _btag in active:
+                if be >= end:
+                    blen = be - bs
+                    if blen < best_len:
+                        best = (bs, be)
+                        best_len = blen
+            if best is not None:
+                key = (False, best[0], best[1])
             else:
-                # Fallback: bare line containing placeholder
                 ls = body.rfind('\n', 0, pos) + 1
                 le = body.find('\n', end)
                 if le == -1:
@@ -327,7 +436,7 @@ def _render_placeholders_in_body(body, notes_by_token):
         containers.setdefault(key, []).append((pos, tok_id))
 
     # Coalesce nested or overlapping container spans into their outermost enclosing span
-    merged_containers = []  # list of [is_note, c_start, c_end, list of (pos, tok_id)]
+    merged_containers = []
     for key in sorted(containers.keys(), key=lambda k: (k[1], -k[2])):
         is_note, c_start, c_end = key
         items = containers[key]
@@ -340,32 +449,33 @@ def _render_placeholders_in_body(body, notes_by_token):
         else:
             merged_containers.append([is_note, c_start, c_end, list(items)])
 
-    # Apply container replacements from back to front so offsets stay exact
-    for is_note, c_start, c_end, items in reversed(merged_containers):
+    def _sub_tok(m):
+        tid = int(m.group(1))
+        note_num, note_text = notes_by_token[tid]
+        return _build_sup_html(note_num, note_text)
+
+    # 单遍前向拼接所有容器替换（O(N) 内存与时间）
+    out_parts = []
+    cursor = 0
+    for is_note, c_start, c_end, items in merged_containers:
+        if c_start > cursor:
+            out_parts.append(body[cursor:c_start])
         segment = body[c_start:c_end]
         ordered_tokens = [tok for _, tok in sorted(items, key=lambda x: x[0])]
-        asides_to_add = []
-
-        def _sub_tok(m):
-            tid = int(m.group(1))
-            note_num, note_text = notes_by_token[tid]
-            return _build_sup_html(note_num, note_text)
-
         rendered_seg = _PLACEHOLDER_PAT.sub(_sub_tok, segment)
-        for tid in ordered_tokens:
-            note_num, note_text = notes_by_token[tid]
-            asides_to_add.append(_build_aside_html(note_num, note_text))
-
+        asides_to_add = [
+            _build_aside_html(*notes_by_token[tid]) for tid in ordered_tokens
+        ]
         if is_note:
-            # Insert new asides right before </note> and reorder asides to match <sup> order
             updated_note = rendered_seg[:-7].rstrip() + '\n' + '\n'.join(asides_to_add) + '\n</note>'
-            replacement = _reorder_asides_in_note(updated_note)
+            out_parts.append(_reorder_asides_in_note(updated_note))
         else:
-            replacement = '<note>\n' + rendered_seg + '\n' + '\n'.join(asides_to_add) + '\n</note>'
+            out_parts.append('<note>\n' + rendered_seg + '\n' + '\n'.join(asides_to_add) + '\n</note>')
+        cursor = c_end
 
-        body = body[:c_start] + replacement + body[c_end:]
-
-    return body
+    if cursor < len(body):
+        out_parts.append(body[cursor:])
+    return ''.join(out_parts)
 
 
 def _parse_pages(pg):
@@ -408,21 +518,30 @@ def _reassemble_pages(has_pages, pages, tail):
     return ''.join(parts)
 
 
-def _find_footnote_target(body, target_id, other_ref_ids, existing_aside_spans):
-    id_pat = compile(
-        r'(?i)<([A-Za-z][A-Za-z0-9:_-]*)\b[^>]*\bid\s*=\s*["\']\s*'
-        + re_escape(target_id)
-        + r'\s*["\'][^>]*>'
-    )
-    for m in id_pat.finditer(body):
-        if _inside_any(m.start(), existing_aside_spans):
+def _index_page_ids(body):
+    """单遍索引页面中所有带 id 属性的元素位置（按大小写不敏感键分组）"""
+    id_map = {}
+    for m in _ELEM_WITH_ID_PAT.finditer(body):
+        id_val = (m.group(2) or m.group(3) or '').strip()
+        if id_val:
+            id_map.setdefault(id_val.lower(), []).append((m.group(1).lower(), m.start(), m.end(), m.group(0)))
+    return id_map
+
+
+def _find_footnote_target(body, target_id, other_ref_ids_lower, existing_aside_spans, id_index, blocks):
+    candidates = id_index.get(target_id.lower())
+    if not candidates:
+        return None
+    target_lower = target_id.lower()
+    for tag, start, end, open_tag in candidates:
+        if _inside_any(start, existing_aside_spans):
             continue
-        tag = m.group(1).lower()
         if tag in ('html', 'head', 'body', 'meta', 'link', 'script', 'style'):
             continue
-        if 'noteref' in m.group(0).lower() or 'duokan-footnote' in m.group(0).lower():
+        open_low = open_tag.lower()
+        if 'noteref' in open_low or 'duokan-footnote' in open_low:
             continue
-        span = _find_balanced_element(body, tag, m.start(), m.end())
+        span = _find_balanced_element(body, tag, start, end)
         if not span:
             continue
 
@@ -430,7 +549,7 @@ def _find_footnote_target(body, target_id, other_ref_ids, existing_aside_spans):
             t_start, t_end = span
             t_tag = tag
         elif tag in ('a', 'span', 'sup', 'b', 'strong', 'em'):
-            blk = _find_enclosing_block(body, span[0], span[1], allowed_tags={'p', 'li', 'dd', 'aside', 'div'})
+            blk = _find_enclosing_block(body, span[0], span[1], allowed_tags={'p', 'li', 'dd', 'aside', 'div'}, blocks=blocks)
             if not blk:
                 continue
             t_tag, t_start, t_end = blk
@@ -438,7 +557,6 @@ def _find_footnote_target(body, target_id, other_ref_ids, existing_aside_spans):
             continue
 
         block_html = body[t_start:t_end]
-        # Safety guards: never consume multi-paragraph chapter wrappers or huge blocks
         if t_tag == 'div':
             if _FORBIDDEN_DIV_CHILD_PAT.search(block_html[block_html.find('>') + 1:]):
                 continue
@@ -449,13 +567,11 @@ def _find_footnote_target(body, target_id, other_ref_ids, existing_aside_spans):
         plain_len = len(_TAG_PAT.sub('', block_html).strip())
         if plain_len == 0 or plain_len > 2000:
             continue
-        # Do not delete a block that also holds another distinct referenced footnote id
+        # O(1) 集合查询冲突 ID，避免 O(K^2) 循环编译正则
         conflict = False
-        for oid in other_ref_ids:
-            if oid == target_id:
-                continue
-            oid_pat = compile(r'(?i)\bid\s*=\s*["\']\s*' + re_escape(oid) + r'\s*["\']')
-            if oid_pat.search(block_html):
+        for m_id in _ANY_ID_VAL_PAT.finditer(block_html):
+            found_id = (m_id.group(1) or m_id.group(2) or '').strip().lower()
+            if found_id and found_id != target_lower and found_id in other_ref_ids_lower:
                 conflict = True
                 break
         if conflict:
@@ -463,6 +579,44 @@ def _find_footnote_target(body, target_id, other_ref_ids, existing_aside_spans):
 
         return t_start, t_end, block_html
     return None
+
+
+def _apply_endnote_ops_linear(body, ops_asc):
+    """单遍前向应用引用占位与目标块删除（含空包裹标签收缩），时间复杂度 O(N)"""
+    out_parts = []
+    cursor = 0
+    for s, e, kind, rep in ops_asc:
+        if s > cursor:
+            out_parts.append(body[cursor:s])
+        if kind == 'ref':
+            out_parts.append(rep)
+            cursor = e
+        else:
+            if body[e:e + 1] == '\n':
+                e += 1
+            cursor = e
+            # 收缩围绕删除点的空包裹标签（仅操作局部前后边界）
+            while True:
+                m_close = _CLOSE_EMPTY_WRAP_PAT.match(body, cursor)
+                if not m_close:
+                    break
+                close_tag = m_close.group(1).lower()
+                # 从 out_parts 尾部定位非空白片段检查匹配开标签
+                idx = len(out_parts) - 1
+                while idx >= 0 and not out_parts[idx].strip():
+                    idx -= 1
+                if idx < 0:
+                    break
+                tail = ''.join(out_parts[idx:])
+                m_open = _OPEN_EMPTY_WRAP_PAT.search(tail)
+                if m_open and m_open.group(1).lower() == close_tag:
+                    out_parts[idx:] = [tail[:m_open.start()]] if m_open.start() > 0 else []
+                    cursor = m_close.end()
+                else:
+                    break
+    if cursor < len(body):
+        out_parts.append(body[cursor:])
+    return ''.join(out_parts)
 
 
 def process_endnotes(pg):
@@ -481,7 +635,7 @@ def process_endnotes(pg):
             idx_to_stem[idx] = stem
             split_groups.setdefault(stem, []).append(idx)
 
-    # Parse <body> slice for each page
+    # Parse <body> slice for each page (lazy id_index & blocks only for referenced target pages)
     page_bodies = []
     for p in pages:
         bm = _BODY_PAT.search(p['content'])
@@ -498,11 +652,12 @@ def process_endnotes(pg):
                 'body': b_html,
                 'aside_spans': aside_spans,
                 'gen_aside_spans': gen_aside_spans,
+                'id_index': None,
+                'blocks': None,
             })
         else:
             page_bodies.append(None)
 
-    # First pass: discover all candidate references and group referenced ids per target page
     raw_refs = []
     target_ids_by_page = {}
     for p_idx, pb in enumerate(page_bodies):
@@ -527,11 +682,12 @@ def process_endnotes(pg):
             else:
                 t_idx = p_idx
             raw_refs.append((p_idx, m.start(), m.end(), t_idx, target_id))
-            target_ids_by_page.setdefault(t_idx, set()).add(target_id)
+            tid_low = target_id.lower()
+            target_ids_by_page.setdefault(t_idx, set()).add(tid_low)
             stem = idx_to_stem.get(t_idx)
             if stem and len(split_groups.get(stem, ())) > 1:
                 for sib_idx in split_groups[stem]:
-                    target_ids_by_page.setdefault(sib_idx, set()).add(target_id)
+                    target_ids_by_page.setdefault(sib_idx, set()).add(tid_low)
 
     if not raw_refs:
         return pg, 0
@@ -540,11 +696,10 @@ def process_endnotes(pg):
     next_tok = 0
     total_count = 0
 
-    # Resolve targets and collect per-page edits
-    ref_edits = {}      # p_idx -> list of (start, end, placeholder)
-    notes_per_page = {} # p_idx -> dict of tok_id -> (note_num, note_text)
-    del_targets = {}    # t_idx -> set of (t_start, t_end)
-    resolved_cache = {} # (t_idx, target_id) -> (t_start, t_end, formatted_text) or None
+    ref_edits = {}
+    notes_per_page = {}
+    del_targets = {}
+    resolved_cache = {}
 
     for p_idx, r_start, r_end, t_idx, target_id in raw_refs:
         cache_key = (t_idx, target_id)
@@ -558,11 +713,16 @@ def process_endnotes(pg):
                 tpb = page_bodies[cand_idx]
                 if tpb is None:
                     continue
+                if tpb['id_index'] is None:
+                    tpb['id_index'] = _index_page_ids(tpb['body'])
+                    tpb['blocks'] = _index_blocks(tpb['body'])
                 found = _find_footnote_target(
                     tpb['body'],
                     target_id,
                     target_ids_by_page.get(cand_idx, set()),
                     tpb['gen_aside_spans'],
+                    tpb['id_index'],
+                    tpb['blocks'],
                 )
                 if found:
                     t_start, t_end, block_html = found
@@ -577,7 +737,6 @@ def process_endnotes(pg):
             continue
         actual_t_idx, t_start, t_end, formatted = target_info
 
-        # Ensure reference and target do not overlap on the same page
         if p_idx == actual_t_idx and not (r_end <= t_start or r_start >= t_end):
             continue
 
@@ -594,7 +753,6 @@ def process_endnotes(pg):
     if total_count == 0:
         return pg, 0
 
-    # Apply combined reference replacements & target deletions per page in reverse offset order
     for p_idx, pb in enumerate(page_bodies):
         if pb is None:
             continue
@@ -603,7 +761,6 @@ def process_endnotes(pg):
         if not r_list and not d_set:
             continue
 
-        # Verify no target deletion overlaps any reference edit on this page
         safe_dels = []
         for ds, de in sorted(d_set, key=lambda x: (x[0], -x[1])):
             if any(not (de <= rs or ds >= re) for rs, re, _ in r_list):
@@ -612,29 +769,10 @@ def process_endnotes(pg):
                 continue
             safe_dels.append((ds, de))
 
-        # Combine into unified sorted ops (descending by start)
-        ops = [(s, e, 'ref', rep) for s, e, rep in r_list] + [(s, e, 'del', '') for s, e in safe_dels]
-        ops.sort(key=lambda x: x[0], reverse=True)
+        ops_asc = [(s, e, 'ref', rep) for s, e, rep in r_list] + [(s, e, 'del', '') for s, e in safe_dels]
+        ops_asc.sort(key=lambda x: x[0])
 
-        body = pb['body']
-        for s, e, kind, rep in ops:
-            if kind == 'ref':
-                body = body[:s] + rep + body[e:]
-            else:
-                if body[e:e + 1] == '\n':
-                    e += 1
-                before = body[:s]
-                after = body[e:]
-                while True:
-                    m_open = _OPEN_EMPTY_WRAP_PAT.search(before)
-                    m_close = _CLOSE_EMPTY_WRAP_PAT.match(after)
-                    if m_open and m_close and m_open.group(1).lower() == m_close.group(1).lower():
-                        before = before[:m_open.start()]
-                        after = after[m_close.end():]
-                    else:
-                        break
-                body = before + after
-
+        body = _apply_endnote_ops_linear(pb['body'], ops_asc)
         if p_idx in notes_per_page:
             body = _render_placeholders_in_body(body, notes_per_page[p_idx])
 
@@ -666,7 +804,6 @@ def process_inline_notes(pg):
             if _inside_any(m.start(), aside_spans):
                 continue
             prefix, num, raw_content = m.group(2), m.group(3), m.group(4)
-            # Reject unbalanced or crossing inline tags inside note content to prevent breaking surrounding HTML
             if not _has_balanced_inline_tags(raw_content):
                 continue
             cleaned_body = _format_note_text(f'{prefix}{num}：{raw_content}')
@@ -685,9 +822,7 @@ def process_inline_notes(pg):
         if not edits:
             continue
 
-        for s, e, rep in reversed(edits):
-            body = body[:s] + rep + body[e:]
-
+        body = _apply_edits_linear(body, edits)
         body = _render_placeholders_in_body(body, notes_map)
         p['content'] = p['content'][:bm.start(2)] + body + p['content'][bm.end(2):]
 

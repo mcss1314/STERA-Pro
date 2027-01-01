@@ -85,32 +85,41 @@ def _to_webp_compatible(pic):
     return pic
 
 
-def _rewrite_url_refs(text, img_map, is_css=False):
-    """仅在 HTML 属性与 CSS url(...) 内按路径边界替换图片文件名，绝不误改正文文本或同名子串（如 1.png 误伤 11.png）"""
-    if not text or not img_map:
-        return text
+def _build_url_rewriter(img_map):
+    """预编译单次联合正则与查表映射，将引用改写从 O(章节×图片数) 降为单遍查表"""
     ordered = sorted(img_map.items(), key=lambda kv: len(kv[0]), reverse=True)
-    pats = []
+    lookup = {}
+    cands = []
     for old_name, new_name in ordered:
-        cands = [old_name]
-        enc_old = quote(old_name, safe='')
-        if enc_old != old_name:
-            cands.append(enc_old)
         enc_new = quote(new_name, safe='')
-        alt = '|'.join(re_escape(c) for c in cands)
-        pats.append((compile(r'(?<=^|/|[\s,])(?:' + alt + r')(?=$|[?#\s,])'), enc_new))
+        for cand in (old_name, quote(old_name, safe='')):
+            if cand and cand not in lookup:
+                lookup[cand] = enc_new
+                cands.append(cand)
+    if not cands:
+        return None
+    cands.sort(key=len, reverse=True)
+    combined_pat = compile(r'(?<=^|/|[\s,])(?:' + '|'.join(re_escape(c) for c in cands) + r')(?=$|[?#\s,])')
 
     def _sub_val(val):
-        out = val
-        for pat, rep in pats:
-            out = pat.sub(rep, out)
-        return out
+        return combined_pat.sub(lambda m: lookup[m.group(0)], val)
+
+    return _sub_val
+
+
+def _rewrite_url_refs(text, img_map, is_css=False, _sub_val=None):
+    """仅在 HTML 属性与 CSS url(...) 内按路径边界替换图片文件名，绝不误改正文文本或同名子串（如 1.png 误伤 11.png）"""
+    if not text or (not img_map and _sub_val is None):
+        return text
+    sub_val = _sub_val or _build_url_rewriter(img_map)
+    if sub_val is None:
+        return text
 
     if is_css:
-        return _CSS_URL_PAT.sub(lambda m: m.group(1) + m.group(2) + _sub_val(m.group(3)) + m.group(2) + m.group(4), text)
+        return _CSS_URL_PAT.sub(lambda m: m.group(1) + m.group(2) + sub_val(m.group(3)) + m.group(2) + m.group(4), text)
 
-    text = _HTML_URL_ATTR_PAT.sub(lambda m: m.group(1) + m.group(2) + _sub_val(m.group(3)) + m.group(2), text)
-    text = _CSS_URL_PAT.sub(lambda m: m.group(1) + m.group(2) + _sub_val(m.group(3)) + m.group(2) + m.group(4), text)
+    text = _HTML_URL_ATTR_PAT.sub(lambda m: m.group(1) + m.group(2) + sub_val(m.group(3)) + m.group(2), text)
+    text = _CSS_URL_PAT.sub(lambda m: m.group(1) + m.group(2) + sub_val(m.group(3)) + m.group(2) + m.group(4), text)
     return text
 
 
@@ -241,13 +250,14 @@ def cpsimg(bk):
                     except Exception:
                         pass
     if IMG:
+        sub_val = _build_url_rewriter(IMG)
         for j in bk.manifest_iter():
             if j[2].endswith(('xhtml+xml', 'css', 'svg+xml')):
                 try:
                     inner = bk.readfile(j[0])
                     if not inner:
                         continue
-                    updated = _rewrite_url_refs(inner, IMG, is_css=j[2].endswith('css'))
+                    updated = _rewrite_url_refs(inner, IMG, is_css=j[2].endswith('css'), _sub_val=sub_val)
                     if updated != inner:
                         bk.writefile(j[0], updated)
                 except Exception as exc:

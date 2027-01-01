@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-from regex import compile, subn
+from functools import lru_cache
+from regex import compile
 from .regrex_dict import XH, XH_ORIG
 from .clear_core import getbsn
 try:
@@ -17,6 +18,22 @@ _CHECK_ATTR_PAT = compile(r'\s*type="check"')
 _MAX_STAR_ITER = 10000
 _MAX_STAR_GROWTH_RATIO = 16
 _MIN_STAR_LEN_LIMIT = 1024 * 1024
+
+
+@lru_cache(maxsize=1024)
+def _compile_rule_pat(raw_pat):
+    """展开 ^^/$$ 并缓存编译后的正则对象，避免多章节循环重复编译"""
+    norm = raw_pat.replace('^^', '(?<![^\\n])').replace('$$', '(?![^\\n])')
+    if norm.startswith('(*'):
+        e = norm.find(')')
+        n = int(norm[2:e]) if e > 2 else 0
+        return True, n, compile(norm[e + 1:])
+    return False, 0, compile(norm)
+
+
+@lru_cache(maxsize=64)
+def _compile_pre_pat(raw_pre):
+    return compile(raw_pre.replace('^^', '(?<![^\\n])').replace('$$', '(?![^\\n])'))
 
 
 def bs(xt, prettify=False):
@@ -66,9 +83,44 @@ class dom:
 def reg(aim, regrex, log=True, debug=False):
     if log and regrex[0]:
         print('\n', regrex[0], '……', sep='')
-    pre = compile(regrex[1].replace('^^', '(?<![^\\n])').replace(
-        '$$', '(?![^\\n])')) if regrex[1] else None
-    for s in regrex[2:]:
+    pre = _compile_pre_pat(regrex[1]) if regrex[1] else None
+    subrules = regrex[2:]
+    if pre and len(subrules) > 1:
+        # 仅扫描一次 pre 分段，避免多条子规则重复切分与拼接整书字符串
+        chunks = []
+        match_indices = []
+        cursor = 0
+        for m in pre.finditer(aim):
+            if m.start() > cursor:
+                chunks.append(aim[cursor:m.start()])
+            match_indices.append(len(chunks))
+            chunks.append(m.group(0))
+            cursor = m.end()
+        if cursor < len(aim):
+            chunks.append(aim[cursor:])
+        if not match_indices:
+            for s in subrules:
+                if debug:
+                    print('　-【', s[0], '】：', sep='')
+                if log:
+                    print(''.join(('　-未匹配到：【', s[0], '】')))
+            return aim
+        for s in subrules:
+            if debug:
+                print('　-【', s[0], '】：', sep='', end='')
+            r = 0
+            for idx in match_indices:
+                part, _r = rex(chunks[idx], s, debug)
+                if _r:
+                    chunks[idx] = part
+                    r += _r
+            if debug:
+                print()
+            if log:
+                print(''.join(('　+替换', str(r), '项：【', s[0], '】') if r else ('　-未匹配到：【', s[0], '】')))
+        return ''.join(chunks)
+
+    for s in subrules:
         if debug:
             print('　-【', s[0], '】：', sep='', end='')
         if pre:
@@ -86,7 +138,7 @@ def reg(aim, regrex, log=True, debug=False):
         if debug:
             print()
         if log:
-            print(''.join(('　+替换', str(r), '项：【', s[0], '】') if r else ('　-未匹配到：【', s[0],  '】')))
+            print(''.join(('　+替换', str(r), '项：【', s[0], '】') if r else ('　-未匹配到：【', s[0], '】')))
     return aim
 
 
@@ -94,22 +146,21 @@ def rex(pg, dic, debug=False):
     ti, step, d = 0, 0, dic[1]
     if callable(d):
         return d(pg)
-    for m in d:
+    for raw_m, r in d.items():
         if debug:
             step += 1
             print('[', step, '/', len(d), ']', sep='', end='')
-        m, r, t = m.replace('^^', '(?<![^\\n])').replace(
-            '$$', '(?![^\\n])'), d[m], 0
-        if m.startswith('(*'):
-            e, x = m.find(')'), 1
-            pat = compile(m[e+1:])
-            n = int(m[2:e]) if e > 2 else 0
+        is_star, n, pat = _compile_rule_pat(raw_m)
+        t = 0
+        if is_star:
+            x = 1
             max_iter = n if n > 0 else _MAX_STAR_ITER
             len_limit = max(len(pg) * _MAX_STAR_GROWTH_RATIO, _MIN_STAR_LEN_LIMIT)
+            has_star_placeholder = isinstance(r, str) and ('*' in r)
             while x <= max_iter:
                 if not pat.search(pg):
                     break
-                rep = r.replace('*', str(x).zfill(3)) if isinstance(r, str) else r
+                rep = r.replace('*', str(x).zfill(3)) if has_star_placeholder else r
                 new_pg, _t = pat.subn(rep, pg)
                 if _t == 0 or new_pg == pg:
                     break
@@ -123,6 +174,6 @@ def rex(pg, dic, debug=False):
                 if n == 0:
                     print(f'　!警告：规则【{dic[0]}】触发迭代上限({_MAX_STAR_ITER})，已强制中止以防死循环')
         else:
-            pg, t = subn(m, r, pg)
+            pg, t = pat.subn(r, pg)
         ti += t
     return pg, ti
