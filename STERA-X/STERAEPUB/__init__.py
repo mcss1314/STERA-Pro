@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+from os import path
 from time import time
 from logging import disable
 from .gui_core import launch
@@ -14,6 +15,14 @@ version = __version__ = '1.3.2'
 __all__ = ['start']
 
 
+def _has_materials_dir(bk):
+    try:
+        mat_dir = path.join(bk._w.plugin_dir, bk._w.plugin_name, 'materials')
+        return path.isdir(mat_dir)
+    except Exception:
+        return False
+
+
 def start(bk):
     disable(), print('【虚空文学旅团STERAePub++ ver', version, '】', sep='')
     para = launch(bk)
@@ -21,7 +30,8 @@ def start(bk):
         st = time()
         if para['auto']:
             if para['del']:
-                clear(bk, mode='misc')
+                # 仅在勾选「套用模板」且本地存在 materials 素材目录时清理旧样式/字体，防止无替代素材时清空全书样式与字体
+                clear(bk, mode='misc', clear_assets=bool(para['tem'] and _has_materials_dir(bk)))
             if para['tem']:
                 buildtem(bk)
             if para['flow_title']:
@@ -48,5 +58,7 @@ def start(bk):
         if para['cps']:
             cpsimg(bk)
         buildtoc(bk), print('\n【运行结束，共计耗时%.2f秒】' % (time()-st))
+        return 0
     else:
         print('\n【运行中止】')
+        return -1

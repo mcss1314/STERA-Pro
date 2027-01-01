@@ -5,19 +5,25 @@ from .regrex_dict import XH, XH_ORIG
 from .clear_core import getbsn
 try:
     from sigil_bs4 import BeautifulSoup
-except:
+except ImportError:
     from bs4 import BeautifulSoup
 
 # DOM正则读写
-wrap, pginfo, pgsplit = compile(r'(?:\r\n|(?<![\r\n])\r(?![\r\n]))'), compile(
-    r'<page id="([^"]*?)" href="([^"]*?)">'), compile(r'\s*</page>\s*')
+wrap = compile(r'(?:\r\n|(?<![\r\n])\r(?![\r\n]))')
+pginfo = compile(r'<page id="([^"]*?)" href="([^"]*?)">')
+pgsplit = compile(r'\s*</page>\s*')
+_PAGE_BLOCK_PAT = compile(r'(?s)<page id="([^"]*?)" href="([^"]*?)">\s*(.*?)\s*</page>(?=\s*(?:<page id="|\Z))')
+_CHECK_ATTR_PAT = compile(r'\s*type="check"')
+_MAX_STAR_ITER = 10000
+_MAX_STAR_GROWTH_RATIO = 16
+_MIN_STAR_LEN_LIMIT = 1024 * 1024
 
 
 def bs(xt, prettify=False):
     if prettify:
         try:
             return BeautifulSoup(xt, 'lxml').prettyprint_xhtml()
-        except:
+        except Exception:
             return BeautifulSoup(xt, 'lxml').prettify()
     else:
         return BeautifulSoup(xt, 'lxml')
@@ -25,7 +31,9 @@ def bs(xt, prettify=False):
 
 class dom:
     def __init__(self, bk, chk=True, orig=False):
-        self.bk, self.chk, self.orig, self.page = bk, chk, orig, '\n'.join((''.join(('<page id="', i[0], '" href="', getbsn(
+        self.bk, self.chk, self.orig = bk, chk, orig
+        self._committed = False
+        self.page = '\n'.join((''.join(('<page id="', i[0], '" href="', getbsn(
             i[1]), '">\n', wrap.sub('\n', bs(bk.readfile(i[0]), True).expandtabs(1)), '\n</page>')) for i in bk.text_iter()))
 
     def __call__(self, *flow):
@@ -33,18 +41,26 @@ class dom:
         for i in range(len(flow)):
             if flow[i]:
                 self.page = reg(self.page, rules[i])
+        self.commit()
         return self
 
-    def __del__(self):
-        pgclear = compile(
-            r'\s*<page.*?>\s*' if self.chk else r'(?:\s*<page.*?>\s*|\s*type="check")')
-        pgs = zip(pginfo.findall(self.page),
-                  pgsplit.split(pgclear.sub('', self.page)))
-        for (id, bsn), data in pgs:
-            try:
-                self.bk.writefile(id, bs(data, True))
-            except:
-                self.bk.addfile(id, bsn, bs(data, True))
+    def commit(self):
+        """显式、确定性地将正则排版结果写回 Sigil 缓冲区（取代依赖 GC 的 __del__ 写回）"""
+        if self._committed:
+            return
+        existing_ids = {item[0] for item in self.bk.manifest_iter()}
+        pages = list(_PAGE_BLOCK_PAT.finditer(self.page))
+        for m in pages:
+            pid, bsn, data = m.group(1), m.group(2), m.group(3)
+            if not self.chk:
+                data = _CHECK_ATTR_PAT.sub('', data)
+            rendered = bs(data, True)
+            if pid in existing_ids:
+                self.bk.writefile(pid, rendered)
+            else:
+                self.bk.addfile(pid, bsn, rendered, 'application/xhtml+xml')
+                existing_ids.add(pid)
+        self._committed = True
 
 
 def reg(aim, regrex, log=True, debug=False):
@@ -56,17 +72,15 @@ def reg(aim, regrex, log=True, debug=False):
         if debug:
             print('　-【', s[0], '】：', sep='', end='')
         if pre:
-            r, pg = 0, [i.group(0) for i in pre.finditer(aim)]
-            p = range(len(pg))
-            for g in p:
-                part = pg[g]
-                aim = aim.split(part, 1)
-                part, _r = rex(part, s, debug)
-                pg[g], aim = ''.join((aim[0], part)), aim[1]
+            r = 0
+
+            def _apply_part(match):
+                nonlocal r
+                part, _r = rex(match.group(0), s, debug)
                 r += _r
-            if pg:
-                pg[-1] = ''.join((pg[-1], aim))
-                aim = ''.join(pg)
+                return part
+
+            aim = pre.sub(_apply_part, aim)
         else:
             aim, r = rex(aim, s, debug)
         if debug:
@@ -88,14 +102,26 @@ def rex(pg, dic, debug=False):
             '$$', '(?![^\\n])'), d[m], 0
         if m.startswith('(*'):
             e, x = m.find(')'), 1
-            m, n = compile(m[e+1:]), int(m[2:e]) if e > 2 else 0
-            while x <= n or not n:
-                if m.search(pg):
-                    pg, _t = m.subn(r.replace('*', str(x).zfill(3)), pg)
-                    t += _t
-                    x += 1
-                else:
+            pat = compile(m[e+1:])
+            n = int(m[2:e]) if e > 2 else 0
+            max_iter = n if n > 0 else _MAX_STAR_ITER
+            len_limit = max(len(pg) * _MAX_STAR_GROWTH_RATIO, _MIN_STAR_LEN_LIMIT)
+            while x <= max_iter:
+                if not pat.search(pg):
                     break
+                rep = r.replace('*', str(x).zfill(3)) if isinstance(r, str) else r
+                new_pg, _t = pat.subn(rep, pg)
+                if _t == 0 or new_pg == pg:
+                    break
+                if n == 0 and len(new_pg) > len_limit:
+                    print(f'　!警告：规则【{dic[0]}】触发长度膨胀上限，已强制中止以防死循环')
+                    break
+                pg = new_pg
+                t += _t
+                x += 1
+            else:
+                if n == 0:
+                    print(f'　!警告：规则【{dic[0]}】触发迭代上限({_MAX_STAR_ITER})，已强制中止以防死循环')
         else:
             pg, t = subn(m, r, pg)
         ti += t

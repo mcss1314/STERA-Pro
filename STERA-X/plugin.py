@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+import traceback
 from STERAEPUB import start
 from sys import exit
 
@@ -15,8 +16,13 @@ def run(bk):
         print('文件不是有效的EPUB3文档，请先转换至EPUB3！')
         return -1
     else:
-        start(bk)
-        return 0
+        try:
+            rc = start(bk)
+            return -1 if rc else 0
+        except Exception:
+            print('\n【运行异常，已中止提交以保护原电子书】')
+            print(traceback.format_exc())
+            return -1
 
 
 if __name__ == '__main__':
